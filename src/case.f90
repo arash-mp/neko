@@ -33,16 +33,13 @@
 !> Defines a simulation case
 module case
   use num_types, only : rp, sp, dp
-  use fluid_pnpn, only : fluid_pnpn_t
-  use fluid_scheme_incompressible, only : fluid_scheme_incompressible_t
-  use fluid_scheme_base, only: fluid_scheme_base_t, fluid_scheme_base_factory
+  use fluid_scheme_base, only: fluid_scheme_base_t, fluid_scheme_factory
   use fluid_output, only : fluid_output_t
   use chkp_output, only : chkp_output_t
   use mesh_field, only : mesh_fld_t
   use parmetis, only : parmetis_partmeshkway
   use redist, only : redist_mesh
   use output_controller, only : output_controller_t
-  use flow_ic, only : set_flow_ic
   use file, only : file_t
   use utils, only : neko_error, mkdir, filename_split, NEKO_FNAME_LEN
   use mesh, only : mesh_t
@@ -147,18 +144,17 @@ contains
     type(file_t) :: msh_file, bdry_file, part_file
     type(mesh_fld_t) :: msh_part, parts
     logical :: found, logical_val, load_balance
-    logical :: write_at_start
+    logical :: write_at_start, output_boundary
     integer :: integer_val, var_type
     real(kind=rp) :: real_val
     real(kind=dp) :: double_val
     real(kind=rp), allocatable :: real_vals(:)
     type(vector_t), pointer :: vec
     character(len=:), allocatable :: string_val, name, file_format
-    character(len=:), allocatable :: fluid_scheme_type, fsi_coupling
     character(len=NEKO_FNAME_LEN) :: lb_file, lb_name, lb_path, lb_ext
     integer :: output_dir_len
     integer :: precision, layout
-    type(json_file) :: scalar_params, numerics_params
+    type(json_file) :: fluid_params, scalar_params, numerics_params
     type(json_file) :: json_subdict
     integer :: n_scalars, i
     logical :: tmp_feature
@@ -293,31 +289,17 @@ contains
     !
     ! Setup fluid scheme
     !
-    call json_get(this%params, 'case.fluid.scheme', string_val)
-
-    fluid_scheme_type = trim(string_val)
-    if (trim(string_val) .eq. 'pnpn_fsi') then
-       call json_get(this%params, 'case.fluid.fsi.coupling', &
-            fsi_coupling)
-       select case (trim(fsi_coupling))
-       case ('greens')
-          fluid_scheme_type = 'pnpn_fsi_greens'
-       case ('subiteration')
-          fluid_scheme_type = 'pnpn_fsi_subiteration'
-       case default
-          call neko_error("Unknown case.fluid.fsi.coupling '" // &
-               trim(fsi_coupling) // &
-               "' (expected 'greens' or 'subiteration')")
-       end select
-    end if
-    call fluid_scheme_base_factory(this%fluid, trim(fluid_scheme_type))
-
     call json_get_or_lookup(this%params, 'case.numerics.polynomial_order', lx)
     lx = lx + 1 ! add 1 to get number of gll points
+    call json_get(this%params, 'case.fluid', fluid_params)
+    call json_get(this%params, 'case.numerics', numerics_params)
+    call json_get_or_default(this%params, 'case.output_boundary', &
+         output_boundary, .false.)
     ! Set time lags in chkp
     call this%chkp%init()
     call this%chkp%add_time_state(this%time)
-    call this%fluid%init(this%msh, lx, this%params, this%user, this%chkp)
+    call fluid_scheme_factory(this%fluid, this%msh, lx, fluid_params, &
+         numerics_params, this%user, this%chkp, output_boundary)
 
 
     !
@@ -344,7 +326,6 @@ contains
 
     if (scalar) then
        allocate(this%scalars)
-       call json_get(this%params, 'case.numerics', numerics_params)
        if (this%params%valid_path('case.scalar')) then
           ! For backward compatibility
           call json_get(this%params, 'case.scalar', scalar_params)
@@ -365,48 +346,18 @@ contains
     !
     ! Setup initial conditions
     !
-    call json_get(this%params, 'case.fluid.initial_condition.type', &
-         string_val)
-    call json_get(this%params, 'case.fluid.initial_condition', &
-         json_subdict)
-
-    call neko_log%section("Fluid initial condition ")
-
-    if (this%params%valid_path('case.restart_file')) then
-       call neko_log%message("Restart file specified, " // &
-            "initial conditions ignored")
-    else if (trim(string_val) .ne. 'user') then
-       call set_flow_ic(this%fluid%u, this%fluid%v, this%fluid%w, &
-            this%fluid%p, this%fluid%c_Xh, this%fluid%gs_Xh, string_val, &
-            json_subdict)
-    else
-       call json_get(this%params, 'case.fluid.scheme', string_val)
-       if (trim(string_val) .eq. 'compressible') then
-          call set_flow_ic(this%fluid%rho, &
-               this%fluid%u, this%fluid%v, this%fluid%w, this%fluid%p, &
-               this%fluid%c_Xh, this%fluid%gs_Xh, &
-               this%user%initial_conditions, this%fluid%name)
-       else
-          call set_flow_ic(this%fluid%u, this%fluid%v, this%fluid%w, &
-               this%fluid%p, this%fluid%c_Xh, this%fluid%gs_Xh, &
-               this%user%initial_conditions, this%fluid%name)
-       end if
-    end if
-
-    call neko_log%end_section()
+    call this%fluid%set_initial_condition(fluid_params, this%user, &
+         this%params%valid_path('case.restart_file'))
 
     if (scalar) then
-       call this%scalars%set_initial_conditions(this%user, &
-            this%params%valid_path('case.restart_file'))
+       if (this%params%valid_path('case.scalar')) then
+          call this%scalars%set_initial_conditions(scalar_params, this%user, &
+               this%params%valid_path('case.restart_file'))
+       else
+          call this%scalars%set_initial_conditions(json_subdict, this%user, &
+               this%params%valid_path('case.restart_file'))
+       end if
     end if
-
-    ! Add initial conditions to BDF scheme (if present)
-    select type (f => this%fluid)
-    type is (fluid_pnpn_t)
-       call f%ulag%set(f%u)
-       call f%vlag%set(f%v)
-       call f%wlag%set(f%w)
-    end select
 
     !
     ! Validate that the case is properly setup for time-stepping
