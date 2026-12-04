@@ -37,8 +37,7 @@ module fsi_results
   use fsi_dynamics, only : fsi_body_t, fsi_body_acceleration
   use ale_manager, only : ale_manager_t
   use json_module, only : json_file
-  use json_utils, only : json_get_or_default, json_get_or_lookup, &
-       json_get_or_lookup_or_default
+  use json_utils, only : json_get_or_default, json_get_or_lookup_or_default
   use time_state, only : time_state_t
   use time_based_controller, only : time_based_controller_t
   use file, only : file_t
@@ -61,6 +60,15 @@ module fsi_results
      logical :: log_results = .true.
      !> Decides at which steps the files are written.
      type(time_based_controller_t) :: controller
+     !> Output control mode and value. The controller is set up from them at
+     !! the first write, where the start and end time are known.
+     character(len=:), allocatable :: control
+     real(kind=dp) :: value = 0.0_dp
+     !> Whether the controller has been set up.
+     logical :: controller_ready = .false.
+     !> Time of the restart, applied to the controller once it is set up.
+     type(time_state_t) :: restart_time
+     logical :: is_restart = .false.
      !> One file and one row per body.
      type(file_t), allocatable :: files(:)
      type(vector_t), allocatable :: rows(:)
@@ -69,12 +77,14 @@ module fsi_results
      procedure, pass(this) :: restart => fsi_results_restart
      procedure, pass(this) :: write => fsi_results_write
      procedure, pass(this) :: free => fsi_results_free
+     procedure, pass(this), private :: init_controller => &
+          fsi_results_init_controller
   end type fsi_results_t
 
 contains
 
   !> Constructor.
-  !! @param params The case file.
+  !! @param params The fluid parameters, i.e. `case.fluid`.
   !! @param bodies The FSI bodies.
   !! @param fsi_dof_map Row of each DOF in the structural system, 0 if the
   !! DOF is not active; (nbodies, 6).
@@ -89,39 +99,31 @@ contains
     integer, intent(in) :: fsi_dof_map(:,:)
     character(len=*), intent(in) :: extra_names(:,:)
     integer, intent(in) :: n_extra(:)
-    character(len=:), allocatable :: control, dir, fname, header
+    character(len=:), allocatable :: control, fname, header
     character(len=1), parameter :: xyz(3) = ['x', 'y', 'z']
-    real(kind=dp) :: value, start_time, end_time
+    real(kind=dp) :: value
     integer :: i, k, ncol, n, value_int
 
     call this%free()
 
-    call json_get_or_default(params, 'case.fluid.fsi.log_results', &
+    call json_get_or_default(params, 'fsi.log_results', &
          this%log_results, .true.)
-    call json_get_or_default(params, 'case.fluid.fsi.output_control', &
+    call json_get_or_default(params, 'fsi.output_control', &
          control, 'tsteps')
     ! As for the other outputs: an integer for steps or samples, a real for
     ! simulation time
     if (control .eq. 'tsteps' .or. control .eq. 'nsamples') then
        call json_get_or_lookup_or_default(params, &
-            'case.fluid.fsi.output_value', value_int, 1)
+            'fsi.output_value', value_int, 1)
        value = real(value_int, kind=dp)
     else if (control .eq. 'simulationtime') then
        call json_get_or_lookup_or_default(params, &
-            'case.fluid.fsi.output_value', value, 1.0_dp)
+            'fsi.output_value', value, 1.0_dp)
     else
        value = 0.0_dp
     end if
-    call json_get_or_lookup_or_default(params, 'case.time.start_time', &
-         start_time, 0.0_dp)
-    call json_get_or_lookup(params, 'case.time.end_time', end_time)
-    call this%controller%init(start_time, end_time, control, value, &
-         write_at_start = .false.)
-
-    call json_get_or_default(params, 'case.output_directory', dir, '')
-    if (len_trim(dir) .gt. 0) then
-       if (dir(len_trim(dir):len_trim(dir)) .ne. '/') dir = trim(dir) // '/'
-    end if
+    this%control = control
+    this%value = value
 
     allocate(this%files(size(bodies)))
     allocate(this%rows(size(bodies)))
@@ -168,14 +170,14 @@ contains
           fname = fname // '.csv'
        end if
        do k = 1, i - 1
-          if (trim(this%files(k)%get_fname()) .eq. dir // fname) then
+          if (trim(this%files(k)%get_fname()) .eq. fname) then
              call neko_error("FSI results: bodies " // &
                   trim(bodies(k)%name) // " and " // trim(bodies(i)%name) // &
                   " write to the same file " // fname)
           end if
        end do
 
-       call this%files(i)%init(dir // fname)
+       call this%files(i)%init(fname)
        call this%files(i)%set_header(header)
        call this%files(i)%set_overwrite(.true.)
        call this%rows(i)%init(ncol)
@@ -216,7 +218,8 @@ contains
 
     if (.not. allocated(this%files)) return
 
-    call this%controller%set_counter(time)
+    this%restart_time = time
+    this%is_restart = .true.
 
     do i = 1, size(this%files)
        call this%files(i)%set_overwrite(.false.)
@@ -252,6 +255,7 @@ contains
     integer :: i, k, n, a, n_extra
 
     if (.not. allocated(this%files)) return
+    if (.not. this%controller_ready) call this%init_controller(time)
     if (.not. this%controller%check(time)) return
 
     do i = 1, size(bodies)
@@ -321,6 +325,21 @@ contains
        deallocate(this%files)
     end if
     call this%controller%free()
+    this%controller_ready = .false.
+    this%is_restart = .false.
   end subroutine fsi_results_free
+
+  !> Set up the output controller from the start and end time of the
+  !! simulation, and continue the counter of a restarted run.
+  !! @param time The current time.
+  subroutine fsi_results_init_controller(this, time)
+    class(fsi_results_t), intent(inout) :: this
+    type(time_state_t), intent(in) :: time
+
+    call this%controller%init(time%start_time, time%end_time, &
+         this%control, this%value, write_at_start = .false.)
+    if (this%is_restart) call this%controller%set_counter(this%restart_time)
+    this%controller_ready = .true.
+  end subroutine fsi_results_init_controller
 
 end module fsi_results

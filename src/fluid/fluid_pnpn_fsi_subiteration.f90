@@ -206,24 +206,38 @@ module fluid_pnpn_fsi_subiteration
      procedure, pass(this) :: commit_histories => subiter_commit_histories
      procedure, pass(this) :: add_spring_jacobian => &
           subiter_add_spring_jacobian
+     !> Set the ALE mesh velocity at t = 0, including the FSI bodies.
+     procedure, pass(this) :: set_initial_mesh_velocity => &
+          subiter_set_initial_mesh_velocity
   end type fluid_pnpn_fsi_subiter_t
 
 contains
 
   !> Initialise the fluid scheme, the FSI bodies and the sub-iteration.
-  subroutine fluid_subiter_init(this, msh, lx, params, user, chkp)
+  !! @param msh The mesh.
+  !! @param lx The number of GLL points in each direction.
+  !! @param params The fluid parameters, i.e. `case.fluid`.
+  !! @param numerics_params The numerical parameters, i.e. `case.numerics`.
+  !! @param user Type with user-defined procedures.
+  !! @param chkp Checkpoint for restarts.
+  !! @param output_boundary Whether to write the boundary condition markers
+  !! to file.
+  subroutine fluid_subiter_init(this, msh, lx, params, numerics_params, user, &
+       chkp, output_boundary)
     class(fluid_pnpn_fsi_subiter_t), target, intent(inout) :: this
     type(mesh_t), target, intent(inout) :: msh
     integer, intent(in) :: lx
     type(json_file), target, intent(inout) :: params
+    type(json_file), target, intent(inout) :: numerics_params
     type(user_t), target, intent(in) :: user
     type(chkp_t), target, intent(inout) :: chkp
+    logical, intent(in) :: output_boundary
     type(checkpoint_payload_t), pointer :: payload
-    type(time_state_t) :: t_init
     integer :: i
 
     ! Initialize the base fluid_pnpn scheme (allocates the mesh and ALE scheme)
-    call this%fluid_pnpn_t%init(msh, lx, params, user, chkp)
+    call this%fluid_pnpn_t%init(msh, lx, params, numerics_params, user, &
+         chkp, output_boundary)
 
     if (this%freeze) then
        call neko_error("FSI does not support case.fluid.freeze.")
@@ -331,17 +345,22 @@ contains
        else
           call this%ale%select_scheme('bdf', params)
        end if
-
-       ! Initial mesh velocity.
-       if (.not. params%valid_path('case.restart_file')) then
-          t_init%t = 0.0_rp
-          t_init%tstep = 0
-          t_init%dt = 0.0_rp
-          call subiter_update_mesh_velocity(this, t_init, .true.)
-       end if
     end if
 
   end subroutine fluid_subiter_init
+
+  !> Set the ALE mesh velocity at t = 0: the prescribed motion plus the
+  !! initial velocity of the FSI bodies. Not called on a restart.
+  subroutine subiter_set_initial_mesh_velocity(this)
+    class(fluid_pnpn_fsi_subiter_t), intent(inout) :: this
+    type(time_state_t) :: t_init
+
+    t_init%t = 0.0_rp
+    t_init%tstep = 0
+    t_init%dt = 0.0_rp
+    call subiter_update_mesh_velocity(this, t_init, .true.)
+
+  end subroutine subiter_set_initial_mesh_velocity
 
   !> Read the structure time integrator. Done before the FSI manager is
   !! initialised, so that the acceleration stores are registered for
@@ -357,7 +376,7 @@ contains
     ! FSI manager / checkpoint registration) so the acceleration checkpoint
     ! store is registered only for the Newmark path.
     call json_get_or_default(params, &
-         'case.fluid.fsi.subiteration.structure_scheme', tmp_str, 'bdf')
+         'fsi.subiteration.structure_scheme', tmp_str, 'bdf')
     select case (trim(tmp_str))
     case ('bdf')
        this%structure_newmark = .false.
@@ -370,7 +389,7 @@ contains
 
     ! Newmark initial acceleration a^0: 'zero' (default) or 'balance'.
     call json_get_or_default(params, &
-         'case.fluid.fsi.subiteration.newmark_initial_acceleration', &
+         'fsi.subiteration.newmark_initial_acceleration', &
          tmp_str, 'zero')
     select case (trim(tmp_str))
     case ('zero')
@@ -390,21 +409,21 @@ contains
     character(:), allocatable :: tmp_str
 
     call json_get_or_default(params, &
-         'case.fluid.fsi.subiteration.max_iterations', this%max_subiter, 20)
+         'fsi.subiteration.max_iterations', this%max_subiter, 20)
     call json_get_or_default(params, &
-         'case.fluid.fsi.subiteration.min_iterations', this%min_subiter, 1)
+         'fsi.subiteration.min_iterations', this%min_subiter, 1)
 
     call json_get_or_default(params, &
-         'case.fluid.fsi.subiteration.coupling_acceleration.method', &
+         'fsi.subiteration.coupling_acceleration.method', &
          tmp_str, 'aitken')
     call json_get_or_default(params, &
-         'case.fluid.fsi.subiteration.coupling_acceleration.' // &
+         'fsi.subiteration.coupling_acceleration.' // &
          'relaxation_value', this%relax, 0.5_rp)
     call json_get_or_default(params, &
-         'case.fluid.fsi.subiteration.coupling_acceleration.aitken_min', &
+         'fsi.subiteration.coupling_acceleration.aitken_min', &
          this%aitken_min, 0.05_rp)
     call json_get_or_default(params, &
-         'case.fluid.fsi.subiteration.coupling_acceleration.aitken_max', &
+         'fsi.subiteration.coupling_acceleration.aitken_max', &
          this%aitken_max, 1.0_rp)
 
     select case (trim(tmp_str))
@@ -424,7 +443,7 @@ contains
     end if
 
     call json_get_or_default(params, &
-         'case.fluid.fsi.subiteration.criterion', tmp_str, 'velocity')
+         'fsi.subiteration.criterion', tmp_str, 'velocity')
     select case (trim(tmp_str))
     case ('velocity')
        this%conv_criterion = CONV_VELOCITY
@@ -439,14 +458,14 @@ contains
             ' (use velocity|force|both|either)')
     end select
     call json_get_or_default(params, &
-         'case.fluid.fsi.subiteration.relative', this%conv_relative, .true.)
+         'fsi.subiteration.relative', this%conv_relative, .true.)
     call json_get_or_default(params, &
-         'case.fluid.fsi.subiteration.tolerance', this%conv_tol, 1.0e-6_rp)
+         'fsi.subiteration.tolerance', this%conv_tol, 1.0e-6_rp)
 
     ! predictor_guess = none | ext ; predictor_order = 0 (advection ramp)
     ! or 1-3.
     call json_get_or_default(params, &
-         'case.fluid.fsi.subiteration.predictor_guess', tmp_str, 'none')
+         'fsi.subiteration.predictor_guess', tmp_str, 'none')
     select case (trim(tmp_str))
     case ('none')
        this%predictor_guess = PRED_NONE
@@ -457,7 +476,7 @@ contains
             ' (use none|ext)')
     end select
     call json_get_or_default(params, &
-         'case.fluid.fsi.subiteration.predictor_order', this%predictor_order, 0)
+         'fsi.subiteration.predictor_order', this%predictor_order, 0)
     if (this%predictor_order < 0 .or. this%predictor_order > 3) then
        call neko_error('predictor_order must be 0 (advection ramp) or 1-3.')
     end if

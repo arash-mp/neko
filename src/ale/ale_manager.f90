@@ -859,23 +859,17 @@ contains
     class(ale_manager_t), intent(inout) :: this
     character(len=*), intent(in) :: mode
     type(json_file), intent(inout) :: params
-    character(len=:), allocatable :: scheme_str, coupling_str
-    logical :: is_subiteration
+    character(len=:), allocatable :: scheme_str
 
     select case (trim(mode))
     case ('ab')
        call ale_scheme_factory(this%scheme, 'ab')
     case ('bdf', 'cn')
-       call json_get(params, 'case.fluid.scheme', scheme_str)
-       call json_get(params, 'case.fluid.fsi.coupling', coupling_str)
-       is_subiteration = (trim(scheme_str) .eq. 'pnpn_fsi_subiteration') .or. &
-            (trim(scheme_str) .eq. 'pnpn_fsi' .and. &
-             trim(coupling_str) .eq. 'subiteration')
-       if (.not. is_subiteration) then
+       call json_get(params, 'scheme', scheme_str)
+       if (trim(scheme_str) .ne. 'pnpn_fsi_subiteration') then
           call neko_error("ALE '" // trim(mode) // "' mesh kinematics is " // &
                "only for the FSI sub-iteration scheme " // &
-               "(case.fluid.scheme='pnpn_fsi', " // &
-               "case.fluid.fsi.coupling='subiteration')")
+               "(case.fluid.scheme='pnpn_fsi_subiteration')")
        end if
        call ale_scheme_factory(this%scheme, trim(mode))
        if (trim(mode) .eq. 'cn' .and. .not. this%has_wm_prev) then

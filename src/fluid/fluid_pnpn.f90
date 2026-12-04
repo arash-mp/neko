@@ -212,6 +212,9 @@ module fluid_pnpn
      !! mesh velocity.
      procedure, pass(this) :: set_initial_condition => &
           fluid_pnpn_set_initial_condition
+     !> Set the ALE mesh velocity at t = 0.
+     procedure, pass(this) :: set_initial_mesh_velocity => &
+          fluid_pnpn_set_initial_mesh_velocity
      !> Set up boundary conditions.
      procedure, pass(this) :: setup_bcs => fluid_pnpn_setup_bcs
      !> Write a field with boundary condition specifications.
@@ -769,7 +772,7 @@ contains
 
     ! Set before the IC
     if (.not. is_restart) then
-       call this%ale%set_initial_mesh_velocity(this%c_Xh)
+       call this%set_initial_mesh_velocity()
     end if
 
     call this%set_initial_condition_base(params, user, is_restart)
@@ -781,6 +784,15 @@ contains
     end if
 
   end subroutine fluid_pnpn_set_initial_condition
+
+  !> Set the ALE mesh velocity at t = 0 from the prescribed body motion.
+  !! Not called on a restart, where it is read from the checkpoint.
+  subroutine fluid_pnpn_set_initial_mesh_velocity(this)
+    class(fluid_pnpn_t), intent(inout) :: this
+
+    call this%ale%set_initial_mesh_velocity(this%c_Xh)
+
+  end subroutine fluid_pnpn_set_initial_mesh_velocity
 
   subroutine fluid_pnpn_free(this)
     class(fluid_pnpn_t), intent(inout) :: this

@@ -163,23 +163,36 @@ module fluid_pnpn_fsi_greens
      procedure, pass(this) :: log_fsi_results => fluid_fsi_log_results
      procedure, pass(this) :: query_frame_prescribed_motion => &
           fluid_fsi_query_frame_prescribed_motion
+     !> Set the ALE mesh velocity at t = 0, including the FSI bodies.
+     procedure, pass(this) :: set_initial_mesh_velocity => &
+          fluid_fsi_set_initial_mesh_velocity
   end type fluid_pnpn_fsi_greens_t
 
 contains
 
   !> Initialise the fluid scheme and the FSI bodies.
-  subroutine fluid_fsi_init(this, msh, lx, params, user, chkp)
+  !! @param msh The mesh.
+  !! @param lx The number of GLL points in each direction.
+  !! @param params The fluid parameters, i.e. `case.fluid`.
+  !! @param numerics_params The numerical parameters, i.e. `case.numerics`.
+  !! @param user Type with user-defined procedures.
+  !! @param chkp Checkpoint for restarts.
+  !! @param output_boundary Whether to write the boundary condition markers
+  !! to file.
+  subroutine fluid_fsi_init(this, msh, lx, params, numerics_params, user, &
+       chkp, output_boundary)
     class(fluid_pnpn_fsi_greens_t), target, intent(inout) :: this
     type(mesh_t), target, intent(inout) :: msh
     integer, intent(in) :: lx
     type(json_file), target, intent(inout) :: params
+    type(json_file), target, intent(inout) :: numerics_params
     type(user_t), target, intent(in) :: user
     type(chkp_t), target, intent(inout) :: chkp
-    type(time_state_t) :: t_init
-    integer :: i
+    logical, intent(in) :: output_boundary
 
     ! Initialize the base PnPn solver
-    call this%fluid_pnpn_t%init(msh, lx, params, user, chkp)
+    call this%fluid_pnpn_t%init(msh, lx, params, numerics_params, user, &
+         chkp, output_boundary)
 
     if (this%freeze) then
        call neko_error("FSI does not support case.fluid.freeze.")
@@ -215,14 +228,14 @@ contains
 
     ! The main pressure solver's limit unless set
     call json_get_or_default(params, &
-         'case.fluid.fsi.pressure_solver.max_iterations', &
+         'fsi.pressure_solver.max_iterations', &
          this%greens_prs_max_iter, this%ksp_prs%max_iter)
     if (this%greens_prs_max_iter .lt. 1) then
        call neko_error("case.fluid.fsi.pressure_solver.max_iterations " // &
             "must be at least 1")
     end if
     call json_get_or_default(params, &
-         'case.fluid.fsi.pressure_solver.rescale_initial_guess', &
+         'fsi.pressure_solver.rescale_initial_guess', &
          this%rescale_greens_prs, .true.)
 
     call fsi_register_checkpoint(this%chkp, this%global_disp_rel, &
@@ -249,32 +262,36 @@ contains
     this%visc_g = 0.0_rp
     call fluid_fsi_init_results(this, params)
 
-    ! For FSI, we calculate the inital mesh velocity here.
-    ! In case of restart, we skip this.
-    if (this%nbodies_fsi > 0 .and. &
-         (.not. params%valid_path('case.restart_file'))) then
-       t_init%t = 0.0_rp
-       t_init%tstep = 0
-       t_init%dt = 0.0_rp
-       do i = 1, this%nbodies_fsi
-          this%batch_ids(i) = this%fsi_bodies(i)%ale_id
-          this%batch_trans(:, i) = this%fsi_bodies(i)%body_vel(1:3)
-          this%batch_ang(:, i) = this%fsi_bodies(i)%body_vel(4:6)
-       end do
-       ! Apply Initial Guess + Prescribed Motion
-       call this%ale%update_mesh_velocity(this%c_Xh, t_init, &
-            override_ids = this%batch_ids, &
-            override_trans = this%batch_trans, &
-            override_ang = this%batch_ang, &
-            out_prescribed_vels = this%temp_prescribed_vels, &
-            mode = ALE_VEL_SUPERPOSE)
-       do i = 1, this%nbodies_fsi
-          this%fsi_bodies(i)%moving_frame_presc_vel(:, 0) = &
-               this%temp_prescribed_vels(:, i)
-       end do
-    end if
-
   end subroutine fluid_fsi_init
+
+  !> Set the ALE mesh velocity at t = 0: the prescribed motion plus the
+  !! initial velocity of the FSI bodies. Not called on a restart.
+  subroutine fluid_fsi_set_initial_mesh_velocity(this)
+    class(fluid_pnpn_fsi_greens_t), intent(inout) :: this
+    type(time_state_t) :: t_init
+    integer :: i
+
+    t_init%t = 0.0_rp
+    t_init%tstep = 0
+    t_init%dt = 0.0_rp
+    do i = 1, this%nbodies_fsi
+       this%batch_ids(i) = this%fsi_bodies(i)%ale_id
+       this%batch_trans(:, i) = this%fsi_bodies(i)%body_vel(1:3)
+       this%batch_ang(:, i) = this%fsi_bodies(i)%body_vel(4:6)
+    end do
+    ! Apply Initial Guess + Prescribed Motion
+    call this%ale%update_mesh_velocity(this%c_Xh, t_init, &
+         override_ids = this%batch_ids, &
+         override_trans = this%batch_trans, &
+         override_ang = this%batch_ang, &
+         out_prescribed_vels = this%temp_prescribed_vels, &
+         mode = ALE_VEL_SUPERPOSE)
+    do i = 1, this%nbodies_fsi
+       this%fsi_bodies(i)%moving_frame_presc_vel(:, 0) = &
+            this%temp_prescribed_vels(:, i)
+    end do
+
+  end subroutine fluid_fsi_set_initial_mesh_velocity
 
   !> Advance the fluid and the FSI bodies one time step.
   subroutine fluid_fsi_step(this, time, dt_controller)

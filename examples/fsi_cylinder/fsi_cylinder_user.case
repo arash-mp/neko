@@ -18,12 +18,11 @@
       "dealias": true
     },
     "fluid": {
-      "scheme": "pnpn_fsi",
+      "scheme": "pnpn_fsi_greens",
       "Re": 100.0,
 
       "fsi": {
         "enabled": true,
-        "coupling": "greens",
         "skip_greens_solve": false,
 
         "bodies": [

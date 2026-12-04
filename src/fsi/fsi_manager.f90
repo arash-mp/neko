@@ -120,39 +120,39 @@ contains
 
     call neko_log%section("Fluid-Structure Interaction")
 
-    if (.not. params%valid_path('case.fluid.fsi')) then
+    if (.not. params%valid_path('fsi')) then
        call neko_error("Missing 'case.fluid.fsi' block in case.json")
     end if
 
-    call json_get(params, 'case.fluid.fsi.enabled', if_fsi)
+    call json_get(params, 'fsi.enabled', if_fsi)
     if (.not. if_fsi) then
-       call neko_error("Scheme pnpn_fsi: FSI block present, but " // &
+       call neko_error("FSI: FSI block present, but " // &
             "'fsi.enabled': false in case file")
     end if
 
-    call json_get_or_default(params, 'case.fluid.fsi.log_forces', log_forces, &
+    call json_get_or_default(params, 'fsi.log_forces', log_forces, &
          .true.)
-    call json_get_or_default(params, 'case.fluid.fsi.long_print', long_print, &
+    call json_get_or_default(params, 'fsi.long_print', long_print, &
          .false.)
-    call json_get_or_default(params, 'case.fluid.fsi.results_long_print', &
+    call json_get_or_default(params, 'fsi.results_long_print', &
          res_long_print, .false.)
-    call json_get_or_default(params, 'case.fluid.fsi.force_scale', &
+    call json_get_or_default(params, 'fsi.force_scale', &
          force_scale, 1.0_rp)
-    call json_get_or_default(params, 'case.fluid.fsi.skip_greens_solve', &
+    call json_get_or_default(params, 'fsi.skip_greens_solve', &
          skip_greens_solve, .false.)
     call json_get_or_default(params, &
-         'case.fluid.fsi.non_linear_correction_term', &
+         'fsi.non_linear_correction_term', &
          non_linear_correction_term, .false.)
 
-    call json_get(params, 'case.fluid.fsi.coupling', temp_str)
-    if (trim(temp_str) .eq. 'subiteration') then
+    call json_get(params, 'scheme', temp_str)
+    if (trim(temp_str) .eq. 'pnpn_fsi_subiteration') then
        skip_greens_solve = .true.
        coupling_mode = "subiteration"
-    else if (trim(temp_str) .eq. 'greens') then
+    else if (trim(temp_str) .eq. 'pnpn_fsi_greens') then
        coupling_mode = "greens"
     else
-       call neko_error("FSI: Unknown coupling mode: " // trim(temp_str) // &
-            ". Must be 'subiteration' or 'greens'.")
+       call neko_error("FSI: Unknown scheme: " // trim(temp_str) // &
+            ". Must be 'pnpn_fsi_greens' or 'pnpn_fsi_subiteration'.")
     end if
 
     if ((.not. skip_greens_solve) .and. coupling_mode == "greens") then
@@ -184,33 +184,33 @@ contains
     end if
 
     call json_get_or_default(params, &
-         'case.fluid.fsi.pressure_solver.projection_space_size', &
+         'fsi.pressure_solver.projection_space_size', &
          fsi_pr_projection_dim, 1)
 
     call json_get_or_default(params, &
-         'case.fluid.fsi.pressure_solver.projection_hold_steps', &
+         'fsi.pressure_solver.projection_hold_steps', &
          fsi_pr_projection_activ_step, 5)
 
     call json_get_or_default(params, &
-         'case.fluid.fsi.pressure_solver.projection_reorthogonalize_basis', &
+         'fsi.pressure_solver.projection_reorthogonalize_basis', &
          fsi_pr_projection_reortho, .false.)
 
     call json_get_or_default(params, &
-         'case.fluid.fsi.velocity_solver.projection_space_size', &
+         'fsi.velocity_solver.projection_space_size', &
          fsi_vel_projection_dim, 0)
 
     call json_get_or_default(params, &
-         'case.fluid.fsi.velocity_solver.projection_hold_steps', &
+         'fsi.velocity_solver.projection_hold_steps', &
          fsi_vel_projection_activ_step, 5)
 
     gravity_vec = 0.0_rp
-    if (params%valid_path('case.fluid.fsi.gravity_vec')) then
-       call json_get(params, 'case.fluid.fsi.gravity_vec', temp_vec, &
+    if (params%valid_path('fsi.gravity_vec')) then
+       call json_get(params, 'fsi.gravity_vec', temp_vec, &
             expected_size = 3)
        gravity_vec = temp_vec
     end if
 
-    call params%info('case.fluid.fsi.bodies', n_children = n_bodies)
+    call params%info('fsi.bodies', n_children = n_bodies)
     nbodies_fsi = n_bodies
     if (nbodies_fsi == 0) then
        call neko_error("FSI: 'case.fluid.fsi.bodies' is empty (no FSI " // &
@@ -339,7 +339,7 @@ contains
     integer, allocatable :: temp_vec_int(:)
     character(len=:), allocatable :: temp_str
 
-    call json_extract_item(params, 'case.fluid.fsi.bodies', i, body_sub)
+    call json_extract_item(params, 'fsi.bodies', i, body_sub)
 
     if (body_sub%valid_path('name')) then
        call json_get(body_sub, 'name', temp_str)
@@ -419,7 +419,7 @@ contains
     cob_position = 0.0_rp
     body%prm%offset_cob = 0.0_rp
     body%prm%mass_disp = 0.0_rp
-    if (params%valid_path('case.fluid.fsi.gravity_vec')) then
+    if (params%valid_path('fsi.gravity_vec')) then
        ! IF Gravity exists, buoyancy is mandatory;
        ! otherwise, the physics is wrong!
        call json_get(body_sub, 'center_of_buoyancy', temp_vec, &

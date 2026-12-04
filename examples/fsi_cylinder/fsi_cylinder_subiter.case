@@ -18,12 +18,11 @@
       "dealias": true
     },
     "fluid": {
-      "scheme": "pnpn_fsi",
+      "scheme": "pnpn_fsi_subiteration",
       "Re": 100.0,
 
       "fsi": {
         "enabled": true,
-        "coupling": "subiteration",
 
         "subiteration": {
           "structure_scheme": "newmark",
