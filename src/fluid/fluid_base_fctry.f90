@@ -35,13 +35,15 @@ submodule (fluid_scheme_base) fluid_base_fctry
   use fluid_pnpn, only : fluid_pnpn_t
   use fluid_pnpn_fsi_greens, only : fluid_pnpn_fsi_greens_t
   use fluid_pnpn_fsi_subiteration, only : fluid_pnpn_fsi_subiter_t
+  use fluid_pnpn_fsi_flexible, only : fluid_pnpn_fsi_flex_t
   use fluid_scheme_compressible_ns, only : fluid_scheme_compressible_ns_t
   use utils, only : neko_type_error, neko_type_registration_error
   implicit none
 
   ! List of all possible types created by the factory routine
-  character(len=25) :: FLUID_KNOWN_TYPES(4) = [character(len=25) :: &
-       "pnpn", "compressible", "pnpn_fsi_greens", "pnpn_fsi_subiteration"]
+  character(len=25) :: FLUID_KNOWN_TYPES(5) = [character(len=25) :: &
+       "pnpn", "compressible", "pnpn_fsi_greens", "pnpn_fsi_subiteration", &
+       "pnpn_fsi_flexible"]
 
 contains
 
@@ -96,6 +98,8 @@ contains
        allocate(fluid_pnpn_fsi_greens_t::object)
     case ("pnpn_fsi_subiteration")
        allocate(fluid_pnpn_fsi_subiter_t::object)
+    case ("pnpn_fsi_flexible")
+       allocate(fluid_pnpn_fsi_flex_t::object)
     case ("compressible")
        allocate(fluid_scheme_compressible_ns_t::object)
     case default

@@ -129,6 +129,8 @@ module fluid_pnpn
 
      !> Pressure projection
      type(projection_t) :: proj_prs
+     !> Results of the last pressure and velocity solves.
+     type(ksp_monitor_t) :: last_ksp_results(4)
      type(projection_vel_t) :: proj_vel
 
      !
@@ -1219,6 +1221,7 @@ contains
             call opadd2cm(u%x, v%x, w%x, du%x, dv%x, dw%x, 1.0_rp, n, msh%gdim)
          end if
 
+         this%last_ksp_results = ksp_results
          call fluid_step_info(time, ksp_results, &
               this%full_stress_formulation, this%strict_convergence, &
               this%allow_stabilization, iter)

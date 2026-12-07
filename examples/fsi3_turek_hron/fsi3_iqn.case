@@ -1,0 +1,198 @@
+{
+ "version": 1.0,
+ "case": {
+  "mesh_file": "th_fluid.nmsh",
+  "output_at_end": false,
+  "output_boundary": false,
+  "output_checkpoints": false,
+  "time": {
+   "end_time": 100.0,
+   "variable_timestep": true,
+   "max_timestep": 0.03,
+   "target_cfl": 0.5
+  },
+  "numerics": {
+   "time_order": 2,
+   "polynomial_order": 7,
+   "dealias": true
+  },
+  "fluid": {
+   "scheme": "pnpn_fsi_flexible",
+   "rho": 1.0,
+   "mu": 0.001,
+   "fsi": {
+     "solid_output_every": 20,
+     "subiteration": {
+     "reuse_steps": 3, 
+     "filter_tolerance": 1e-2,
+     "stop_unconverged": false,
+     "max_iterations": 40,
+     "tolerance": 0.0001,
+     "relaxation": 0.001,
+     "absolute_tolerance": 3e-04,
+         "stagnation_iterations": 3,
+     "resolved_reduction": 10.0
+    },
+    "solid": {
+     "mesh_file": "th_solid.nmsh",
+     "material": {
+      "type": "stvk",
+      "density": 1.0,
+      "young_modulus": 5600.0,
+      "poisson_ratio": 0.4
+     },
+     "solver": {
+      "projection_space_size": 10,
+      "max_iterations": 50000,
+      "relative_tolerance": 1e-10,
+
+     "preconditioner": { "type": "phmg", "pcoarsening_schedule": [2] }
+
+
+     },
+     "boundary_conditions": [
+      {
+       "type": "fixed",
+       "components": [
+        1,
+        1,
+        1
+       ],
+       "zone_indices": [
+        1
+       ]
+      },
+      {
+       "type": "fixed",
+       "components": [
+        0,
+        0,
+        1
+       ],
+       "zone_indices": [
+        5,
+        6
+       ]
+      },
+      {
+       "type": "fsi_interface",
+       "zone_indices": [
+        2,
+        3,
+        4
+       ]
+      }
+     ],
+     "monitor_point": [
+      0.6,
+      0.2,
+      0.0
+     ]
+    }
+   },
+   "initial_condition": {
+    "type": "uniform",
+    "value": [0.0, 0.0, 0.0]
+//    "type": "field",
+//    "file_name": "IC_p70.f00000",
+//    "mesh_file_name" : "ICM_p70.f00000"
+   },
+   "velocity_solver": {
+    "type": "cg",
+    "preconditioner": {
+     "type": "jacobi"
+    },
+    "absolute_tolerance": 1e-8,
+    "max_iterations": 800
+   },
+
+      "pressure_solver": {
+        "type": "gmres",
+        "preconditioner": {
+          "type": "phmg",
+
+          "update": {
+            "enabled": true,
+            "eigs": {
+              "enabled": true,
+              "frequency": 50,
+              "warm_start": true,
+              "warm_start_iterations": 50
+            }
+          }
+
+      },
+        "projection_space_size": 8,
+        "projection_reorthogonalize_basis": true,
+        "absolute_tolerance": 1e-7,
+        "max_iterations": 1000
+      },
+
+
+   "ale": {
+    "enabled": true,
+    "solver": {
+     "projection_space_size": 10,
+     "type": "cg",
+     "preconditioner": {
+      "type": "jacobi"
+     },
+     "absolute_tolerance": 1e-07,
+     "max_iterations": 10000
+    },
+    "bodies": [
+     {
+      "name": "flag",
+      "zone_indices": [
+       5
+      ],
+      "stiff_geom": {
+       "type": "cheap_dist",
+       "decay_profile": "tanh",
+       "gain": 20.0,
+       "stiff_dist": 0.1
+      }
+     }
+    ]
+   },
+   "boundary_conditions": [
+    {
+     "type": "expression_velocity",
+"value": ["1.5*2.0*4*y*(0.41-y)/0.41^2", "0", "0"],
+
+     "zone_indices": [
+      1
+     ]
+    },
+    {
+     "type": "outflow",
+     "zone_indices": [
+      2
+     ]
+    },
+    {
+     "type": "no_slip",
+     "zone_indices": [
+      3
+     ]
+    },
+    {
+     "type": "no_slip",
+     "zone_indices": [
+      4
+     ]
+    },
+    {
+     "type": "no_slip",
+     "zone_indices": [
+      5
+     ],
+     "moving": true
+    }
+   ],
+            "output_control": "tsteps",
+            "output_value": 20
+
+  }
+ }
+}

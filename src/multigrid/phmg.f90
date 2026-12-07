@@ -260,6 +260,8 @@ contains
        this%phmg_hrchy%lvl(i)%coef%ifh2 = coef%ifh2
        call copy(this%phmg_hrchy%lvl(i)%coef%h1, coef%h1, &
             this%phmg_hrchy%lvl(i)%dm_Xh%size())
+       call copy(this%phmg_hrchy%lvl(i)%coef%h2, coef%h2, &
+            this%phmg_hrchy%lvl(i)%dm_Xh%size())
 
        call this%phmg_hrchy%lvl(i)%bc%init_base(this%phmg_hrchy%lvl(i)%coef)
        if (bclst%size() .gt. 0 ) then

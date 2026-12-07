@@ -8,6 +8,7 @@ neko_fortran_SOURCES = \
 	ale/ale_scheme_bdf.f90\
 	ale/ale_scheme_cn.f90\
 	ale/ale_scheme_fctry.f90\
+	ale/ale_mesh_extension.f90\
 	ale/bcknd/cpu/ale_routines_cpu.f90\
 	ale/bcknd/device/ale_routines_device.F90\
 	api/neko_api.f90\
@@ -306,6 +307,7 @@ neko_fortran_SOURCES = \
 	fluid/fluid_pnpn.f90\
 	fluid/fluid_pnpn_fsi_greens.f90\
 	fluid/fluid_pnpn_fsi_subiteration.f90\
+	fluid/fluid_pnpn_fsi_flexible.f90\
 	fluid/fluid_base_fctry.f90\
 	fluid/fluid_pnpn_bc_fctry.f90\
 	fluid/compressible_ns_bc_fctry.f90\
@@ -335,6 +337,10 @@ neko_fortran_SOURCES = \
 	fsi/fsi_manager.f90\
 	fsi/fsi_dynamics.f90\
 	fsi/fsi_results.f90\
+	solid/solid_material.f90\
+	solid/solid_operators.f90\
+	solid/ax_solid.f90\
+	solid/solid.f90\
 	common/time_step_controller.f90\
 	simulation.f90\
 	math/ax_helm_fctry.f90\

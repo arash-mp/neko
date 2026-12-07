@@ -1,0 +1,993 @@
+! Copyright (c) 2026, The Neko Authors
+! All rights reserved.
+!
+! Redistribution and use in source and binary forms, with or without
+! modification, are permitted provided that the following conditions
+! are met:
+!
+!   * Redistributions of source code must retain the above copyright
+!     notice, this list of conditions and the following disclaimer.
+!
+!   * Redistributions in binary form must reproduce the above
+!     copyright notice, this list of conditions and the following
+!     disclaimer in the documentation and/or other materials provided
+!     with the distribution.
+!
+!   * Neither the name of the authors nor the names of its
+!     contributors may be used to endorse or promote products derived
+!     from this software without specific prior written permission.
+!
+! THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+! "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+! LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
+! FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE
+! COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
+! INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
+! BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+! LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+! CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+! LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
+! ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+! POSSIBILITY OF SUCH DAMAGE.
+!
+!
+!> PnPn fluid scheme strongly coupled to an elastic solid by sub-iteration.
+!! @details Dirichlet-Neumann partitioning. The fluid receives the velocity
+!! of the solid on the interface, the solid receives the Cauchy stress of
+!! the fluid. The interface velocity is updated with the interface
+!! quasi-Newton method IQN-ILS (Degroote, Bathe and Vierendeels, 2009). The
+!! solid is integrated with Newmark and the mesh with Crank-Nicolson, which
+!! are the same trapezoidal rule, so the fluid interface follows the solid
+!! exactly. CPU only, no restart.
+module fluid_pnpn_fsi_flexible
+  use fluid_pnpn, only : fluid_pnpn_t
+  use solid, only : solid_t
+  use ale_mesh_extension, only : ale_mesh_extension_t
+  use global_interpolation, only : global_interpolation_t
+  use field, only : field_t
+  use field_math, only : field_copy, field_rzero
+  use operators, only : strain_rate
+  use num_types, only : rp, dp
+  use neko_config, only : NEKO_BCKND_DEVICE
+  use time_state, only : time_state_t
+  use time_step_controller, only : time_step_controller_t
+  use json_module, only : json_file
+  use json_utils, only : json_get, json_get_or_default
+  use utils, only : neko_error
+  use profiler, only : profiler_start_region, profiler_end_region
+  use logger, only : neko_log, LOG_SIZE
+  use mesh, only : mesh_t
+  use user_intf, only : user_t
+  use checkpoint, only : chkp_t
+  use math, only : copy, glsc3
+  use comm, only : pe_rank
+  use file, only : file_t
+  use vector, only : vector_t
+  use mpi_f08, only : MPI_Wtime
+  implicit none
+  private
+
+  type, public, extends(fluid_pnpn_t) :: fluid_pnpn_fsi_flex_t
+     !> The elastic solid, on its own mesh.
+     type(solid_t) :: solid
+     !> Extension of the interface velocity to the mesh velocity.
+     type(ale_mesh_extension_t) :: extension
+
+     !> Finds fluid interface nodes in the solid mesh.
+     type(global_interpolation_t) :: solid_to_fluid
+     !> Finds solid interface facet nodes in the fluid mesh.
+     type(global_interpolation_t) :: fluid_to_solid
+
+     !> Interface velocity iterate, used on the moving boundary nodes only.
+     type(field_t) :: vg_x, vg_y, vg_z
+     !> Interface residual and its previous value, moving boundary nodes.
+     real(kind=rp), allocatable :: r(:, :), r_prev(:, :)
+     !> Solid velocity at the fluid interface nodes and its previous value.
+     real(kind=rp), allocatable :: vs(:, :), vs_prev(:, :)
+     real(kind=rp), allocatable :: mr(:, :)
+     !> Update of the interface velocity iterate.
+     real(kind=rp), allocatable :: dvg(:, :)
+     !> IQN-ILS: differences of the residual (V) and of the solid velocity
+     !! (W) between consecutive sub-iterations, and the orthonormalised V
+     !! (Q). Third index is the column, oldest first: the columns kept from
+     !! previous time steps, then the ones of the current step.
+     real(kind=rp), allocatable :: iqn_v(:, :, :), iqn_w(:, :, :)
+     real(kind=rp), allocatable :: iqn_q(:, :, :)
+     !> Number of previous time steps whose columns are kept.
+     integer :: iqn_reuse
+     !> Number of columns of each kept step, oldest step first, and the
+     !! number of kept steps.
+     integer, allocatable :: iqn_step_cols(:)
+     integer :: iqn_nsteps = 0
+     !> Number of columns that passed the filter in the last update, and
+     !! the number of columns it had.
+     integer :: iqn_nused = 0
+     integer :: iqn_nstored = 0
+     !> A column is left out if its part orthogonal to the newer columns is
+     !! smaller than this fraction of its norm.
+     real(kind=rp) :: iqn_filter
+     !> Multiplicity weights of the fluid interface nodes.
+     real(kind=rp), allocatable :: wgt(:)
+     !> Fluid stress at the solid interface facet nodes.
+     real(kind=rp), allocatable :: sig(:, :), sig_k(:)
+     !> Fluid stress fields.
+     type(field_t) :: s11, s22, s33, s12, s13, s23
+
+     !> Sub-iteration settings.
+     integer :: max_subiter
+     integer :: min_subiter
+     real(kind=rp) :: tol_rel
+     real(kind=rp) :: tol_abs
+     !> Stop the run with an error if a step does not converge. If false,
+     !! a warning is written and the run continues.
+     logical :: stop_unconverged
+     !> Relaxation of the first sub-iteration of a step.
+     real(kind=rp) :: relax
+     !> A sub-iteration is resolved if its pressure solve reduced the
+     !! residual by at least this factor. Otherwise the fluid did not see
+     !! the change of the interface velocity to the accuracy of its
+     !! solver, and no quasi-Newton column is stored. 0 switches the test
+     !! off.
+     real(kind=rp) :: resolved_reduction
+     !> Stagnation: the step ends when this many sub-iterations in a row
+     !! were not resolved. 0 switches the test off.
+     integer :: stag_iter
+     !> Robin term on the solid side of the interface: the solid feels the
+     !! extra traction rho_f * am_length / dt * (v_fluid - v_solid), the
+     !! inertia of a fluid layer of this thickness. 0 switches it off.
+     real(kind=rp) :: am_length
+     real(kind=rp), allocatable :: vf(:, :)
+     !> Quasi-Newton method: 'iqn_ils' reuses the columns of the last
+     !! reuse_steps steps in the least-squares problem, 'iqn_imvj' keeps
+     !! the Jacobian of the last reuse_steps steps and corrects it with the
+     !! columns of the current step.
+     logical :: imvj
+     !> Multi-vector Jacobian of the previous steps, M = sum_j w_j z_j^T.
+     real(kind=rp), allocatable :: mvj_w(:, :, :), mvj_z(:, :, :)
+     integer, allocatable :: mvj_step_cols(:)
+     integer :: mvj_nsteps = 0
+     !> Order of the time extrapolation of the interface velocity that
+     !! starts a step, 0 for the velocity of the previous step.
+     integer :: predictor_order
+     !> Accepted interface velocities of the last steps, newest first, and
+     !! the time steps that led to them.
+     real(kind=rp), allocatable :: vs_hist(:, :, :)
+     real(kind=rp) :: dt_hist(3) = 0.0_rp
+     integer :: n_hist = 0
+     !> Use the pressure and velocity projection spaces in all
+     !! sub-iterations, not only in the first one of a step.
+     logical :: proj_all
+     !> Write the solid fields every this many steps, 0 for never.
+     integer :: solid_output_every
+     integer :: solid_output_count = 0
+     !> Time series of the step results, one row per time step.
+     type(file_t) :: results_file
+     type(vector_t) :: results_row
+
+     !> Fluid reference of the sub-iterations.
+     type(field_t) :: u_ref, v_ref, w_ref, p_ref
+     type(field_t) :: fx_ref, fy_ref, fz_ref
+     type(field_t) :: ue_ref, ve_ref, we_ref
+     !> Mesh coordinates at the old time level.
+     type(field_t) :: mesh_x_lag(1), mesh_y_lag(1), mesh_z_lag(1)
+   contains
+     procedure, pass(this) :: init => fluid_flex_init
+     procedure, pass(this) :: step => fluid_flex_step
+     procedure, pass(this) :: free => fluid_flex_free
+     procedure, pass(this) :: restart => fluid_flex_restart
+     procedure, pass(this) :: iqn_qr => flex_iqn_qr
+     procedure, pass(this) :: mvj_apply => flex_mvj_apply
+     procedure, pass(this) :: mvj_end_step => flex_mvj_end_step
+     procedure, pass(this), private :: solve_mesh_velocity => &
+          flex_solve_mesh_velocity
+     procedure, pass(this), private :: transfer_stress => flex_transfer_stress
+     procedure, pass(this), private :: transfer_velocity => &
+          flex_transfer_velocity
+     procedure, pass(this), private :: interface_dot => flex_interface_dot
+     procedure, pass(this), private :: iqn_update => flex_iqn_update
+     procedure, pass(this), private :: iqn_end_step => flex_iqn_end_step
+  end type fluid_pnpn_fsi_flex_t
+
+contains
+
+  !> Initialise the fluid, the solid, the mesh extension and the interface
+  !! transfer.
+  subroutine fluid_flex_init(this, msh, lx, params, numerics_params, user, &
+       chkp, output_boundary)
+    class(fluid_pnpn_fsi_flex_t), target, intent(inout) :: this
+    type(mesh_t), target, intent(inout) :: msh
+    integer, intent(in) :: lx
+    type(json_file), target, intent(inout) :: params
+    type(json_file), target, intent(inout) :: numerics_params
+    type(user_t), target, intent(in) :: user
+    type(chkp_t), target, intent(inout) :: chkp
+    logical, intent(in) :: output_boundary
+    type(json_file) :: solid_params
+    real(kind=rp), allocatable :: x(:), y(:), z(:)
+    integer :: i, k, n, n_f
+    character(len=LOG_SIZE) :: log_buf
+    character(len=:), allocatable :: fname, method
+
+    call this%fluid_pnpn_t%init(msh, lx, params, numerics_params, user, &
+         chkp, output_boundary)
+
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       call neko_error("pnpn_fsi_flexible: only the CPU backend is supported")
+    end if
+    if (this%freeze) then
+       call neko_error("pnpn_fsi_flexible does not support case.fluid.freeze")
+    end if
+    if (.not. this%ale%active) then
+       call neko_error("pnpn_fsi_flexible needs case.fluid.ale.enabled")
+    end if
+
+    call neko_log%section("Flexible fluid-structure interaction")
+
+    call json_get(params, 'fsi.subiteration.max_iterations', this%max_subiter)
+    call json_get_or_default(params, 'fsi.subiteration.min_iterations', &
+         this%min_subiter, 2)
+    call json_get(params, 'fsi.subiteration.tolerance', this%tol_rel)
+    call json_get_or_default(params, 'fsi.subiteration.absolute_tolerance', &
+         this%tol_abs, 1.0e-12_rp)
+    call json_get(params, 'fsi.subiteration.relaxation', this%relax)
+    call json_get_or_default(params, 'fsi.subiteration.stop_unconverged', &
+         this%stop_unconverged, .false.)
+    call json_get(params, 'fsi.subiteration.reuse_steps', this%iqn_reuse)
+    if (this%iqn_reuse .lt. 0) then
+       call neko_error('fsi.subiteration.reuse_steps must not be negative')
+    end if
+    call json_get_or_default(params, 'fsi.subiteration.filter_tolerance', &
+         this%iqn_filter, 1.0e-2_rp)
+    call json_get_or_default(params, 'fsi.subiteration.stagnation_iterations', &
+         this%stag_iter, 0)
+    call json_get_or_default(params, 'fsi.subiteration.resolved_reduction', &
+         this%resolved_reduction, 0.0_rp)
+    if (this%stag_iter .gt. 0 .and. this%resolved_reduction .le. 0.0_rp) then
+       call neko_error('fsi.subiteration.stagnation_iterations needs ' // &
+            'fsi.subiteration.resolved_reduction')
+    end if
+    call json_get_or_default(params, 'fsi.subiteration.added_mass_length', &
+         this%am_length, 0.0_rp)
+    call json_get_or_default(params, 'fsi.subiteration.method', method, &
+         'iqn_ils')
+    if (method .ne. 'iqn_ils' .and. method .ne. 'iqn_imvj') then
+       call neko_error("fsi.subiteration.method must be 'iqn_ils' or " // &
+            "'iqn_imvj'")
+    end if
+    this%imvj = method .eq. 'iqn_imvj'
+    call json_get_or_default(params, 'fsi.subiteration.predictor_order', &
+         this%predictor_order, 0)
+    if (this%predictor_order .lt. 0 .or. this%predictor_order .gt. 2) then
+       call neko_error('fsi.subiteration.predictor_order must be 0, 1 or 2')
+    end if
+    call json_get_or_default(params, &
+         'fsi.subiteration.projection_in_all_subiterations', &
+         this%proj_all, .false.)
+    call json_get_or_default(params, 'fsi.solid_output_every', &
+         this%solid_output_every, 0)
+
+    ! Time series file. The name as given, with the csv suffix added if it
+    ! is missing.
+    call json_get_or_default(params, 'fsi.output_filename', fname, &
+         'FSI_flexible_results')
+    k = len(fname)
+    if (k .lt. 4) then
+       fname = fname // '.csv'
+    else if (fname(k-3:k) .ne. '.csv') then
+       fname = fname // '.csv'
+    end if
+    call this%results_file%init(fname)
+    call this%results_file%set_header('time,disp_x,disp_y,disp_z,' // &
+         'sub_iterations,converged,interface_residual,wall_time')
+    call this%results_file%set_overwrite(.true.)
+    call this%results_row%init(7)
+
+    ! The mesh moves, so the pressure operator changes between solves and a
+    ! stored projection basis is no longer orthonormal for it.
+    if (this%pr_projection_dim .gt. 0 .and. &
+         .not. this%pr_projection_reorthogonalize_basis) then
+       call neko_error("pnpn_fsi_flexible: a pressure projection space " // &
+            "requires pressure_solver.projection_reorthogonalize_basis")
+    end if
+
+    ! The solid, with the polynomial order of the fluid
+    call json_get(params, 'fsi.solid', solid_params)
+    call this%solid%init(solid_params, lx)
+    if (this%solid%n_if .eq. 0 .and. pe_rank .eq. 0) then
+       call neko_log%message("Note: no solid interface nodes on rank 0")
+    end if
+
+    ! Mesh extension on the undeformed fluid mesh
+    call this%extension%init(this%ale, this%gs_Xh, params)
+
+    ! Newmark solid with a Crank-Nicolson mesh
+    call this%ale%select_scheme('cn', params)
+
+    n = this%dm_Xh%size()
+    n_f = this%ale%bc_moving%msk(0)
+
+    ! Solid velocity at the fluid interface nodes
+    allocate(x(n_f), y(n_f), z(n_f))
+    allocate(this%wgt(n_f))
+    do i = 1, n_f
+       k = this%ale%bc_moving%msk(i)
+       x(i) = this%dm_Xh%x%x(k, 1, 1, 1)
+       y(i) = this%dm_Xh%y%x(k, 1, 1, 1)
+       z(i) = this%dm_Xh%z%x(k, 1, 1, 1)
+       this%wgt(i) = this%c_Xh%mult(k, 1, 1, 1)
+    end do
+    call this%solid_to_fluid%init(this%solid%dm)
+    call this%solid_to_fluid%find_points(x, y, z, n_f)
+    deallocate(x, y, z)
+
+    ! Fluid stress at the solid interface facet nodes
+    call this%fluid_to_solid%init(this%dm_Xh)
+    call this%fluid_to_solid%find_points(this%solid%if_x, this%solid%if_y, &
+         this%solid%if_z, this%solid%n_if)
+
+    allocate(this%r(n_f, 3), this%r_prev(n_f, 3), this%vs(n_f, 3))
+    allocate(this%vs_prev(n_f, 3), this%dvg(n_f, 3))
+    allocate(this%vs_hist(n_f, 3, 3))
+    allocate(this%mr(n_f, 3))
+    if (this%imvj) then
+       allocate(this%mvj_w(n_f, 3, this%max_subiter * (this%iqn_reuse + 1)))
+       allocate(this%mvj_z(n_f, 3, this%max_subiter * (this%iqn_reuse + 1)))
+       allocate(this%mvj_step_cols(this%iqn_reuse + 1))
+       this%mvj_step_cols = 0
+    end if
+    allocate(this%iqn_v(n_f, 3, this%max_subiter * (this%iqn_reuse + 1)))
+    allocate(this%iqn_w(n_f, 3, this%max_subiter * (this%iqn_reuse + 1)))
+    allocate(this%iqn_q(n_f, 3, this%max_subiter * (this%iqn_reuse + 1)))
+    allocate(this%iqn_step_cols(this%iqn_reuse + 1))
+    this%iqn_step_cols = 0
+    allocate(this%sig(6, this%solid%n_if), this%sig_k(this%solid%n_if))
+    allocate(this%vf(3, this%solid%n_if))
+    this%r = 0.0_rp
+    this%r_prev = 0.0_rp
+    this%vs = 0.0_rp
+
+    call this%vg_x%init(this%dm_Xh, 'fsi_vg_x')
+    call this%vg_y%init(this%dm_Xh, 'fsi_vg_y')
+    call this%vg_z%init(this%dm_Xh, 'fsi_vg_z')
+    call this%s11%init(this%dm_Xh, 'fsi_s11')
+    call this%s22%init(this%dm_Xh, 'fsi_s22')
+    call this%s33%init(this%dm_Xh, 'fsi_s33')
+    call this%s12%init(this%dm_Xh, 'fsi_s12')
+    call this%s13%init(this%dm_Xh, 'fsi_s13')
+    call this%s23%init(this%dm_Xh, 'fsi_s23')
+    call this%u_ref%init(this%dm_Xh, 'u_ref')
+    call this%v_ref%init(this%dm_Xh, 'v_ref')
+    call this%w_ref%init(this%dm_Xh, 'w_ref')
+    call this%p_ref%init(this%dm_Xh, 'p_ref')
+    call this%fx_ref%init(this%dm_Xh, 'fx_ref')
+    call this%fy_ref%init(this%dm_Xh, 'fy_ref')
+    call this%fz_ref%init(this%dm_Xh, 'fz_ref')
+    call this%ue_ref%init(this%dm_Xh, 'ue_ref')
+    call this%ve_ref%init(this%dm_Xh, 've_ref')
+    call this%we_ref%init(this%dm_Xh, 'we_ref')
+    call this%mesh_x_lag(1)%init(this%dm_Xh, 'fsi_mesh_x_lag1')
+    call this%mesh_y_lag(1)%init(this%dm_Xh, 'fsi_mesh_y_lag1')
+    call this%mesh_z_lag(1)%init(this%dm_Xh, 'fsi_mesh_z_lag1')
+    call copy(this%mesh_x_lag(1)%x, this%c_Xh%dof%x%x, n)
+    call copy(this%mesh_y_lag(1)%x, this%c_Xh%dof%y%x, n)
+    call copy(this%mesh_z_lag(1)%x, this%c_Xh%dof%z%x, n)
+
+    write(log_buf, '(A,I0,A,ES10.3,A,F6.3)') 'Sub-iterations: max ', &
+         this%max_subiter, '  tolerance ', this%tol_rel, '  relaxation ', &
+         this%relax
+    call neko_log%message(log_buf)
+    call neko_log%end_section()
+  end subroutine fluid_flex_init
+
+  !> Restart is not implemented.
+  subroutine fluid_flex_restart(this, chkp)
+    class(fluid_pnpn_fsi_flex_t), target, intent(inout) :: this
+    type(chkp_t), intent(inout) :: chkp
+
+    call neko_error("pnpn_fsi_flexible: restart is not implemented")
+  end subroutine fluid_flex_restart
+
+  !> Weighted inner product of two interface vectors, each interface node
+  !! counted once.
+  function flex_interface_dot(this, a, b) result(res)
+    class(fluid_pnpn_fsi_flex_t), intent(in) :: this
+    real(kind=rp), intent(in) :: a(:, :), b(:, :)
+    real(kind=rp) :: res
+    integer :: n_f
+
+    n_f = size(this%wgt)
+    res = glsc3(a(:, 1), b(:, 1), this%wgt, n_f) + &
+         glsc3(a(:, 2), b(:, 2), this%wgt, n_f) + &
+         glsc3(a(:, 3), b(:, 3), this%wgt, n_f)
+  end function flex_interface_dot
+
+  !> IQN-ILS update of the interface velocity iterate.
+  !! @details With V and W the differences of the residual and of the solid
+  !! velocity over the sub-iterations, find the c that minimises |r + V c|
+  !! and set dv = r + W c, so that the new iterate is vs + W c. The
+  !! least-squares problem is solved by a QR factorisation of V, newest
+  !! column first. A column that is nearly linearly dependent on newer ones
+  !! is left out, see iqn_filter.
+  !! @param ncol Number of columns in V and W.
+  subroutine flex_iqn_update(this, ncol)
+    class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
+    integer, intent(in) :: ncol
+    real(kind=rp) :: rmat(ncol, ncol), c(ncol)
+    logical :: keep(ncol)
+    integer :: i, j
+
+    call this%iqn_qr(ncol, rmat, keep)
+
+    ! R c = -Q^T r. Column j depends on the newer columns i > j only, so
+    ! the substitution starts at the oldest kept column.
+    this%iqn_nused = count(keep)
+    this%iqn_nstored = ncol
+
+    c = 0.0_rp
+    do j = 1, ncol
+       if (.not. keep(j)) cycle
+       c(j) = -this%interface_dot(this%iqn_q(:, :, j), this%r)
+       do i = 1, j - 1
+          c(j) = c(j) - rmat(j, i) * c(i)
+       end do
+       c(j) = c(j) / rmat(j, j)
+    end do
+
+    this%dvg = this%r
+    do j = 1, ncol
+       this%dvg = this%dvg + c(j) * this%iqn_w(:, :, j)
+    end do
+  end subroutine flex_iqn_update
+
+  !> QR factorisation of the residual differences V by modified
+  !! Gram-Schmidt, from the newest column (ncol) to the oldest. A column
+  !! that is nearly linearly dependent on newer ones is left out.
+  !! @param ncol Number of columns.
+  !! @param rmat Triangular factor, rmat(i, j) for the newer columns i > j.
+  !! @param keep Columns that are kept.
+  subroutine flex_iqn_qr(this, ncol, rmat, keep)
+    class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
+    integer, intent(in) :: ncol
+    real(kind=rp), intent(out) :: rmat(ncol, ncol)
+    logical, intent(out) :: keep(ncol)
+    real(kind=rp) :: vnorm, qnorm
+    integer :: i, j
+
+    rmat = 0.0_rp
+    do j = ncol, 1, -1
+       this%iqn_q(:, :, j) = this%iqn_v(:, :, j)
+       vnorm = sqrt(this%interface_dot(this%iqn_q(:, :, j), &
+            this%iqn_q(:, :, j)))
+       do i = ncol, j + 1, -1
+          if (.not. keep(i)) cycle
+          rmat(i, j) = this%interface_dot(this%iqn_q(:, :, i), &
+               this%iqn_q(:, :, j))
+          this%iqn_q(:, :, j) = this%iqn_q(:, :, j) - &
+               rmat(i, j) * this%iqn_q(:, :, i)
+       end do
+       qnorm = sqrt(this%interface_dot(this%iqn_q(:, :, j), &
+            this%iqn_q(:, :, j)))
+       keep(j) = qnorm .gt. this%iqn_filter * vnorm
+       if (keep(j)) then
+          rmat(j, j) = qnorm
+          this%iqn_q(:, :, j) = this%iqn_q(:, :, j) / qnorm
+       end if
+    end do
+  end subroutine flex_iqn_qr
+
+  !> Product of the multi-vector Jacobian of the previous steps with an
+  !! interface vector, M y = sum_j w_j (z_j, y).
+  subroutine flex_mvj_apply(this, y, my)
+    class(fluid_pnpn_fsi_flex_t), intent(in) :: this
+    real(kind=rp), intent(in) :: y(:, :)
+    real(kind=rp), intent(out) :: my(:, :)
+    integer :: j
+
+    my = 0.0_rp
+    do j = 1, sum(this%mvj_step_cols(1:this%mvj_nsteps))
+       my = my + this%interface_dot(this%mvj_z(:, :, j), y) * &
+            this%mvj_w(:, :, j)
+    end do
+  end subroutine flex_mvj_apply
+
+  !> Multi-vector update: add the columns of this step to the Jacobian,
+  !! M = M_prev + (W - M_prev V) V^+, and drop the oldest step if there is
+  !! one too many. The rows of V^+ follow from the QR factors of V.
+  !! @param ncol Number of columns of this step.
+  subroutine flex_mvj_end_step(this, ncol)
+    class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
+    integer, intent(in) :: ncol
+    real(kind=rp) :: rmat(ncol, ncol)
+    logical :: keep(ncol)
+    integer :: i, j, n0, nnew, ndrop, nall
+
+    if (this%iqn_reuse .eq. 0) return
+
+    call this%iqn_qr(ncol, rmat, keep)
+    ! Row j of V^+, stored in place of q_j
+    do j = 1, ncol
+       if (.not. keep(j)) cycle
+       do i = 1, j - 1
+          if (.not. keep(i)) cycle
+          this%iqn_q(:, :, j) = this%iqn_q(:, :, j) - &
+               rmat(j, i) * this%iqn_q(:, :, i)
+       end do
+       this%iqn_q(:, :, j) = this%iqn_q(:, :, j) / rmat(j, j)
+    end do
+
+    n0 = sum(this%mvj_step_cols(1:this%mvj_nsteps))
+    nnew = 0
+    do j = 1, ncol
+       if (.not. keep(j)) cycle
+       nnew = nnew + 1
+       this%mvj_w(:, :, n0 + nnew) = this%iqn_w(:, :, j)
+       this%mvj_z(:, :, n0 + nnew) = this%iqn_q(:, :, j)
+    end do
+    this%mvj_nsteps = this%mvj_nsteps + 1
+    this%mvj_step_cols(this%mvj_nsteps) = nnew
+
+    if (this%mvj_nsteps .gt. this%iqn_reuse) then
+       nall = n0 + nnew
+       ndrop = this%mvj_step_cols(1)
+       this%mvj_w(:, :, 1:nall - ndrop) = this%mvj_w(:, :, ndrop + 1:nall)
+       this%mvj_z(:, :, 1:nall - ndrop) = this%mvj_z(:, :, ndrop + 1:nall)
+       this%mvj_step_cols(1:this%mvj_nsteps - 1) = &
+            this%mvj_step_cols(2:this%mvj_nsteps)
+       this%mvj_nsteps = this%mvj_nsteps - 1
+    end if
+  end subroutine flex_mvj_end_step
+
+  !> Keep the columns of the last iqn_reuse time steps for the next step.
+  !! @param ncol Number of columns at the end of the step.
+  subroutine flex_iqn_end_step(this, ncol)
+    class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
+    integer, intent(in) :: ncol
+    integer :: ndrop, nkeep
+
+    ! The columns of this step join the kept ones
+    this%iqn_nsteps = this%iqn_nsteps + 1
+    this%iqn_step_cols(this%iqn_nsteps) = ncol - &
+         sum(this%iqn_step_cols(1:this%iqn_nsteps - 1))
+
+    ! Drop the oldest step if there is one too many
+    if (this%iqn_nsteps .gt. this%iqn_reuse) then
+       ndrop = this%iqn_step_cols(1)
+       nkeep = ncol - ndrop
+       this%iqn_v(:, :, 1:nkeep) = this%iqn_v(:, :, ndrop + 1:ncol)
+       this%iqn_w(:, :, 1:nkeep) = this%iqn_w(:, :, ndrop + 1:ncol)
+       this%iqn_step_cols(1:this%iqn_nsteps - 1) = &
+            this%iqn_step_cols(2:this%iqn_nsteps)
+       this%iqn_nsteps = this%iqn_nsteps - 1
+    end if
+  end subroutine flex_iqn_end_step
+
+  !> Mesh velocity from the current interface velocity iterate.
+  subroutine flex_solve_mesh_velocity(this)
+    class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
+
+    call this%extension%solve(this%ale%wm_x, this%vg_x, this%ale, 1)
+    call this%extension%solve(this%ale%wm_y, this%vg_y, this%ale, 2)
+    call this%extension%solve(this%ale%wm_z, this%vg_z, this%ale, 3)
+  end subroutine flex_solve_mesh_velocity
+
+  !> Fluid Cauchy stress, sigma = -p I + 2 mu S, sent to the solid.
+  subroutine flex_transfer_stress(this)
+    class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
+
+    call strain_rate(this%s11%x, this%s22%x, this%s33%x, this%s12%x, &
+         this%s13%x, this%s23%x, this%u%x, this%v%x, this%w%x, this%c_Xh)
+
+    this%s11%x = 2.0_rp * this%mu%x * this%s11%x - this%p%x
+    this%s22%x = 2.0_rp * this%mu%x * this%s22%x - this%p%x
+    this%s33%x = 2.0_rp * this%mu%x * this%s33%x - this%p%x
+    this%s12%x = 2.0_rp * this%mu%x * this%s12%x
+    this%s13%x = 2.0_rp * this%mu%x * this%s13%x
+    this%s23%x = 2.0_rp * this%mu%x * this%s23%x
+
+    call this%fluid_to_solid%evaluate(this%sig_k, this%s11%x, .true.)
+    this%sig(1, :) = this%sig_k
+    call this%fluid_to_solid%evaluate(this%sig_k, this%s22%x, .true.)
+    this%sig(2, :) = this%sig_k
+    call this%fluid_to_solid%evaluate(this%sig_k, this%s33%x, .true.)
+    this%sig(3, :) = this%sig_k
+    call this%fluid_to_solid%evaluate(this%sig_k, this%s12%x, .true.)
+    this%sig(4, :) = this%sig_k
+    call this%fluid_to_solid%evaluate(this%sig_k, this%s13%x, .true.)
+    this%sig(5, :) = this%sig_k
+    call this%fluid_to_solid%evaluate(this%sig_k, this%s23%x, .true.)
+    this%sig(6, :) = this%sig_k
+
+    call this%solid%set_interface_stress(this%sig)
+  end subroutine flex_transfer_stress
+
+  !> Trial velocity of the solid at the fluid interface nodes.
+  subroutine flex_transfer_velocity(this)
+    class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
+
+    call this%solid_to_fluid%evaluate(this%vs(:, 1), this%solid%vx%x, .true.)
+    call this%solid_to_fluid%evaluate(this%vs(:, 2), this%solid%vy%x, .true.)
+    call this%solid_to_fluid%evaluate(this%vs(:, 3), this%solid%vz%x, .true.)
+  end subroutine flex_transfer_velocity
+
+  !> Advance the fluid and the solid one time step.
+  subroutine fluid_flex_step(this, time, dt_controller)
+    class(fluid_pnpn_fsi_flex_t), target, intent(inout) :: this
+    type(time_state_t), intent(in) :: time
+    type(time_step_controller_t), intent(in) :: dt_controller
+    real(kind=rp) :: beta(0:3), rnorm, vnorm, res_target, d(3)
+    real(kind=rp) :: tau(3), lag
+    integer :: j, m, nstall
+    logical :: stagnated, resolved
+    real(kind=dp) :: t0, t1, t_mesh, t_fluid, t_solid
+    integer :: nadv, i, k, kit, n, n_f, nsub, ncol
+    logical :: converged
+    character(len=LOG_SIZE) :: log_buf
+    character(len=12) :: step_str
+
+    n = this%dm_Xh%size()
+    n_f = this%ale%bc_moving%msk(0)
+    nadv = this%ext_bdf%nadv
+    ! Not used by the Crank-Nicolson mesh update, required by its interface
+    beta = 0.0_rp
+
+    ! wm^n for the Crank-Nicolson reposition
+    call this%ale%snapshot_mesh_velocity()
+
+    ! Explicit right-hand side, assembled once on x^n
+    call this%assemble_rhs(time)
+    call this%ulag%update()
+    call this%vlag%update()
+    call this%wlag%update()
+
+    call field_copy(this%u_ref, this%u)
+    call field_copy(this%v_ref, this%v)
+    call field_copy(this%w_ref, this%w)
+    call field_copy(this%p_ref, this%p)
+    call field_copy(this%fx_ref, this%f_x)
+    call field_copy(this%fy_ref, this%f_y)
+    call field_copy(this%fz_ref, this%f_z)
+    call field_copy(this%ue_ref, this%u_e)
+    call field_copy(this%ve_ref, this%v_e)
+    call field_copy(this%we_ref, this%w_e)
+
+    ! Start value of the interface velocity: Lagrange extrapolation in
+    ! time through the accepted velocities of the last steps. The time
+    ! steps may differ.
+    if (this%predictor_order .gt. 0 .and. &
+         this%n_hist .gt. this%predictor_order) then
+       tau(1) = 0.0_rp
+       tau(2) = -this%dt_hist(1)
+       tau(3) = -this%dt_hist(1) - this%dt_hist(2)
+       this%dvg = 0.0_rp
+       do j = 1, this%predictor_order + 1
+          lag = 1.0_rp
+          do m = 1, this%predictor_order + 1
+             if (m .ne. j) lag = lag * &
+                  (real(time%dt, kind=rp) - tau(m)) / (tau(j) - tau(m))
+          end do
+          this%dvg = this%dvg + lag * this%vs_hist(:, :, j)
+       end do
+       do i = 1, n_f
+          k = this%ale%bc_moving%msk(i)
+          this%vg_x%x(k, 1, 1, 1) = this%dvg(i, 1)
+          this%vg_y%x(k, 1, 1, 1) = this%dvg(i, 2)
+          this%vg_z%x(k, 1, 1, 1) = this%dvg(i, 3)
+       end do
+    end if
+
+    converged = .false.
+    stagnated = .false.
+    nstall = 0
+    nsub = 0
+    res_target = 0.0_rp
+    ncol = sum(this%iqn_step_cols(1:this%iqn_nsteps))
+    rnorm = 0.0_rp
+    vnorm = 0.0_rp
+    t0 = MPI_Wtime()
+    t_mesh = 0.0_dp
+    t_fluid = 0.0_dp
+    t_solid = 0.0_dp
+
+    write(step_str, '(I12)') time%tstep
+    step_str = adjustl(step_str)
+    this%iqn_nused = 0
+    this%iqn_nstored = 0
+
+    do kit = 1, this%max_subiter
+       nsub = kit
+       write(log_buf, '(A,I0,A)') '------FSI sub-iteration ', kit, '------'
+       call neko_log%message(log_buf)
+
+       ! Frozen explicit terms; u, p restart from u^n on the first pass and
+       ! from the previous pass afterwards
+       call field_copy(this%f_x, this%fx_ref)
+       call field_copy(this%f_y, this%fy_ref)
+       call field_copy(this%f_z, this%fz_ref)
+       call field_copy(this%u_e, this%ue_ref)
+       call field_copy(this%v_e, this%ve_ref)
+       call field_copy(this%w_e, this%we_ref)
+       if (kit .eq. 1) then
+          call field_copy(this%u, this%u_ref)
+          call field_copy(this%v, this%v_ref)
+          call field_copy(this%w, this%w_ref)
+          call field_copy(this%p, this%p_ref)
+       end if
+
+       ! Mesh: velocity from the interface iterate, then x^{n+1}
+       t1 = MPI_Wtime()
+       call this%solve_mesh_velocity()
+       call this%ale%advance_mesh_implicit(this%c_Xh, time, beta, nadv, &
+            this%mesh_x_lag, this%mesh_y_lag, this%mesh_z_lag)
+       call this%recompute_metrics()
+       t_mesh = t_mesh + MPI_Wtime() - t1
+
+       ! Fluid on the trial mesh
+       t1 = MPI_Wtime()
+       call profiler_start_region('Fluid', 1)
+       if (kit .eq. 1 .or. this%proj_all) then
+          call this%solve(time, dt_controller, this%proj_prs, this%proj_vel)
+       else
+          call this%solve(time, dt_controller)
+       end if
+       call profiler_end_region('Fluid', 1)
+       resolved = .true.
+       if (this%resolved_reduction .gt. 0.0_rp) then
+          resolved = this%last_ksp_results(1)%res_start .ge. &
+               this%resolved_reduction * this%last_ksp_results(1)%res_final
+       end if
+       t_fluid = t_fluid + MPI_Wtime() - t1
+       ! The mesh solves of this pass, below the table of the fluid solves
+       do i = 1, 3
+          call this%extension%last_mon(i)%print_result(time%tstep)
+       end do
+
+       ! Solid under the fluid load
+       t1 = MPI_Wtime()
+       call profiler_start_region('Solid', 2)
+       call this%transfer_stress()
+       if (this%am_length .gt. 0.0_rp) then
+          ! Fluid velocity on the interface, which is the current iterate
+          call this%fluid_to_solid%evaluate(this%sig_k, this%u%x, .true.)
+          this%vf(1, :) = this%sig_k
+          call this%fluid_to_solid%evaluate(this%sig_k, this%v%x, .true.)
+          this%vf(2, :) = this%sig_k
+          call this%fluid_to_solid%evaluate(this%sig_k, this%w%x, .true.)
+          this%vf(3, :) = this%sig_k
+          call this%solid%set_interface_robin(this%rho%x(1, 1, 1, 1) * &
+               this%am_length / real(time%dt, kind=rp), this%vf)
+       end if
+       call this%solid%solve_trial(real(time%dt, kind=rp))
+       call this%transfer_velocity()
+       call profiler_end_region('Solid', 2)
+       t_solid = t_solid + MPI_Wtime() - t1
+
+       ! Interface residual: solid velocity minus the iterate
+       do i = 1, n_f
+          k = this%ale%bc_moving%msk(i)
+          this%r(i, 1) = this%vs(i, 1) - this%vg_x%x(k, 1, 1, 1)
+          this%r(i, 2) = this%vs(i, 2) - this%vg_y%x(k, 1, 1, 1)
+          this%r(i, 3) = this%vs(i, 3) - this%vg_z%x(k, 1, 1, 1)
+       end do
+       rnorm = sqrt(this%interface_dot(this%r, this%r))
+       vnorm = sqrt(this%interface_dot(this%vs, this%vs))
+
+       ! New column from the change since the previous pass
+       if (kit .gt. 1) then
+          if (resolved) then
+             ncol = ncol + 1
+             this%iqn_v(:, :, ncol) = this%r - this%r_prev
+             this%iqn_w(:, :, ncol) = this%vs - this%vs_prev
+             ! Multi-vector: the part the kept Jacobian does not explain
+             if (this%imvj) then
+                call this%mvj_apply(this%iqn_v(:, :, ncol), this%dvg)
+                this%iqn_w(:, :, ncol) = this%iqn_w(:, :, ncol) - this%dvg
+             end if
+          end if
+       end if
+       this%r_prev = this%r
+       this%vs_prev = this%vs
+
+       ! The residual is compared with the target. The columns are the ones of
+       ! the update that gave the iterate of this pass.
+       res_target = this%tol_abs + this%tol_rel * vnorm
+       write(log_buf, '(A12,A3,A11,3x,A7,3x,A15,3x,A15)') &
+            'Solid       ', ' | ', 'Newton its:', 'CG its:', &
+            'Start residual:', 'Final residual:'
+       call neko_log%message(log_buf)
+       write(log_buf, '(A12,A3,I11,3x,I7,3x,E15.9,3x,E15.9)') &
+            step_str, ' | ', this%solid%last_newton_iter, &
+            this%solid%last_ksp_iter, this%solid%last_res_start, &
+            this%solid%last_res_final
+       call neko_log%message(log_buf)
+       write(log_buf, '(A12,A3,A15,3x,A15,3x,A21)') &
+            'Interface   ', ' | ', 'Residual:', 'Target:', &
+            'Columns used/stored:'
+       call neko_log%message(log_buf)
+       write(log_buf, '(A12,A3,E15.9,3x,E15.9,3x,I9,A3,I0)') &
+            step_str, ' | ', rnorm, res_target, this%iqn_nused, ' / ', &
+            this%iqn_nstored
+       call neko_log%message(log_buf)
+
+       if (kit .ge. this%min_subiter .and. rnorm .le. res_target) then
+          converged = .true.
+          exit
+       end if
+
+       ! Stagnation: the fluid no longer resolves the interface updates
+       nstall = merge(0, nstall + 1, resolved .or. kit .eq. 1)
+       if (this%stag_iter .gt. 0 .and. nstall .ge. this%stag_iter) then
+          stagnated = .true.
+          exit
+       end if
+
+       ! Quasi-Newton update, or relaxation if there is no information yet
+       if (this%imvj) then
+          if (ncol .eq. 0 .and. this%mvj_nsteps .eq. 0) then
+             this%dvg = this%relax * this%r
+          else
+             call this%mvj_apply(this%r, this%mr)
+             if (ncol .gt. 0) then
+                call this%iqn_update(ncol)
+             else
+                this%dvg = this%r
+             end if
+             this%dvg = this%dvg - this%mr
+          end if
+       else if (ncol .gt. 0) then
+          call this%iqn_update(ncol)
+       else
+          this%dvg = this%relax * this%r
+       end if
+
+       do i = 1, n_f
+          k = this%ale%bc_moving%msk(i)
+          this%vg_x%x(k, 1, 1, 1) = this%vg_x%x(k, 1, 1, 1) + this%dvg(i, 1)
+          this%vg_y%x(k, 1, 1, 1) = this%vg_y%x(k, 1, 1, 1) + this%dvg(i, 2)
+          this%vg_z%x(k, 1, 1, 1) = this%vg_z%x(k, 1, 1, 1) + this%dvg(i, 3)
+       end do
+    end do
+
+    if (stagnated) then
+       write(log_buf, '(A,ES11.4)') &
+            'WARNING: FSI sub-iteration stagnated at residual ', rnorm
+       call neko_log%message(log_buf)
+    else if (.not. converged) then
+       write(log_buf, '(A,I0,A,ES11.4)') &
+            'FSI sub-iteration did not converge in ', &
+            this%max_subiter, ' iterations, residual ', rnorm
+       if (this%stop_unconverged) call neko_error(trim(log_buf))
+       call neko_log%message('WARNING: ' // trim(log_buf))
+    end if
+
+    ! History for the predictor
+    this%vs_hist(:, :, 3) = this%vs_hist(:, :, 2)
+    this%vs_hist(:, :, 2) = this%vs_hist(:, :, 1)
+    this%vs_hist(:, :, 1) = this%vs
+    this%dt_hist(2:3) = this%dt_hist(1:2)
+    this%dt_hist(1) = real(time%dt, kind=rp)
+    this%n_hist = min(this%n_hist + 1, 3)
+    if (this%imvj) then
+       call this%mvj_end_step(ncol)
+    else
+       call this%iqn_end_step(ncol)
+    end if
+
+    ! The interface takes the velocity of the accepted solid state, so the
+    ! committed mesh follows the solid without drift.
+    do i = 1, n_f
+       k = this%ale%bc_moving%msk(i)
+       this%vg_x%x(k, 1, 1, 1) = this%vs(i, 1)
+       this%vg_y%x(k, 1, 1, 1) = this%vs(i, 2)
+       this%vg_z%x(k, 1, 1, 1) = this%vs(i, 3)
+    end do
+    call this%solve_mesh_velocity()
+
+    ! Mass matrix history on x^n, then the accepted x^{n+1}
+    call copy(this%c_Xh%dof%x%x, this%mesh_x_lag(1)%x, n)
+    call copy(this%c_Xh%dof%y%x, this%mesh_y_lag(1)%x, n)
+    call copy(this%c_Xh%dof%z%x, this%mesh_z_lag(1)%x, n)
+    call this%c_Xh%recompute_metrics()
+    call this%c_Xh%update_B_history()
+    call this%ale%advance_mesh_implicit(this%c_Xh, time, beta, nadv, &
+         this%mesh_x_lag, this%mesh_y_lag, this%mesh_z_lag)
+    call this%recompute_metrics()
+    call copy(this%mesh_x_lag(1)%x, this%c_Xh%dof%x%x, n)
+    call copy(this%mesh_y_lag(1)%x, this%c_Xh%dof%y%x, n)
+    call copy(this%mesh_z_lag(1)%x, this%c_Xh%dof%z%x, n)
+
+    call this%solid%commit()
+
+    ! Time, monitored displacement, sub-iterations, residual, wall time
+    d = 0.0_rp
+    if (this%solid%has_monitor) d = this%solid%monitor_value()
+    call neko_log%message('----------FSI summary----------')
+    if (converged) then
+       write(log_buf, '(A,I0,A)') 'Sub-iterations :   ', nsub, &
+            '   (converged)'
+    else if (stagnated) then
+       write(log_buf, '(A,I0,A)') 'Sub-iterations :   ', nsub, &
+            '   (STAGNATED)'
+    else
+       write(log_buf, '(A,I0,A)') 'Sub-iterations :   ', nsub, &
+            '   (NOT CONVERGED)'
+    end if
+    call neko_log%message(log_buf)
+    write(log_buf, '(A,E15.9,A,E15.9)') 'Interface res. :   ', rnorm, &
+         '   target ', res_target
+    call neko_log%message(log_buf)
+    write(log_buf, '(A,4(A,F7.2))') 'Time (s)       :   ', 'mesh', t_mesh, &
+         '   fluid', t_fluid, '   solid', t_solid, '   total', &
+         MPI_Wtime() - t0
+    call neko_log%message(log_buf)
+    write(log_buf, '(A12,A3,A14,3(2x,A14))') 'Monitor     ', ' | ', &
+         't:', 'ux:', 'uy:', 'uz:'
+    call neko_log%message(log_buf)
+    write(log_buf, '(A12,A3,ES14.7,3(2x,ES14.7))') step_str, ' | ', time%t, d
+    call neko_log%message(log_buf)
+
+    this%results_row%x(1:3) = d
+    this%results_row%x(4) = real(nsub, kind=rp)
+    this%results_row%x(5) = merge(1.0_rp, 0.0_rp, converged)
+    if (stagnated) this%results_row%x(5) = 2.0_rp
+    this%results_row%x(6) = rnorm
+    this%results_row%x(7) = real(MPI_Wtime() - t0, kind=rp)
+    call this%results_file%write(this%results_row, time%t)
+
+    if (this%solid_output_every .gt. 0) then
+       if (mod(time%tstep, this%solid_output_every) .eq. 0) then
+          call this%solid%write_fields('solid.fld', &
+               real(time%t, kind=rp), this%solid_output_count)
+          this%solid_output_count = this%solid_output_count + 1
+       end if
+    end if
+  end subroutine fluid_flex_step
+
+  !> Destructor.
+  subroutine fluid_flex_free(this)
+    class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
+
+    call this%solid_to_fluid%free()
+    call this%fluid_to_solid%free()
+    call this%extension%free()
+    call this%solid%free()
+    call this%results_row%free()
+    if (allocated(this%r)) deallocate(this%r)
+    if (allocated(this%r_prev)) deallocate(this%r_prev)
+    if (allocated(this%vs)) deallocate(this%vs)
+    if (allocated(this%vs_prev)) deallocate(this%vs_prev)
+    if (allocated(this%vs_hist)) deallocate(this%vs_hist)
+    if (allocated(this%dvg)) deallocate(this%dvg)
+    if (allocated(this%iqn_v)) deallocate(this%iqn_v)
+    if (allocated(this%iqn_w)) deallocate(this%iqn_w)
+    if (allocated(this%iqn_q)) deallocate(this%iqn_q)
+    if (allocated(this%iqn_step_cols)) deallocate(this%iqn_step_cols)
+    if (allocated(this%wgt)) deallocate(this%wgt)
+    if (allocated(this%sig)) deallocate(this%sig)
+    if (allocated(this%sig_k)) deallocate(this%sig_k)
+    call this%vg_x%free()
+    call this%vg_y%free()
+    call this%vg_z%free()
+    call this%s11%free()
+    call this%s22%free()
+    call this%s33%free()
+    call this%s12%free()
+    call this%s13%free()
+    call this%s23%free()
+    call this%u_ref%free()
+    call this%v_ref%free()
+    call this%w_ref%free()
+    call this%p_ref%free()
+    call this%fx_ref%free()
+    call this%fy_ref%free()
+    call this%fz_ref%free()
+    call this%ue_ref%free()
+    call this%ve_ref%free()
+    call this%we_ref%free()
+    call this%mesh_x_lag(1)%free()
+    call this%mesh_y_lag(1)%free()
+    call this%mesh_z_lag(1)%free()
+
+    call this%fluid_pnpn_t%free()
+  end subroutine fluid_flex_free
+
+end module fluid_pnpn_fsi_flexible

@@ -866,10 +866,12 @@ contains
        call ale_scheme_factory(this%scheme, 'ab')
     case ('bdf', 'cn')
        call json_get(params, 'scheme', scheme_str)
-       if (trim(scheme_str) .ne. 'pnpn_fsi_subiteration') then
+       if (trim(scheme_str) .ne. 'pnpn_fsi_subiteration' .and. &
+            trim(scheme_str) .ne. 'pnpn_fsi_flexible') then
           call neko_error("ALE '" // trim(mode) // "' mesh kinematics is " // &
-               "only for the FSI sub-iteration scheme " // &
-               "(case.fluid.scheme='pnpn_fsi_subiteration')")
+               "only for the FSI sub-iteration schemes " // &
+               "(case.fluid.scheme='pnpn_fsi_subiteration' or " // &
+               "'pnpn_fsi_flexible')")
        end if
        call ale_scheme_factory(this%scheme, trim(mode))
        if (trim(mode) .eq. 'cn' .and. .not. this%has_wm_prev) then
