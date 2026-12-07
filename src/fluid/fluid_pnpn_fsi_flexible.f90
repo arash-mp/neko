@@ -193,12 +193,80 @@ module fluid_pnpn_fsi_flexible
      procedure, pass(this), private :: transfer_stress => flex_transfer_stress
      procedure, pass(this), private :: transfer_velocity => &
           flex_transfer_velocity
+     procedure, pass(this), private :: log_settings => flex_log_settings
      procedure, pass(this), private :: interface_dot => flex_interface_dot
      procedure, pass(this), private :: iqn_update => flex_iqn_update
      procedure, pass(this), private :: iqn_end_step => flex_iqn_end_step
   end type fluid_pnpn_fsi_flex_t
 
 contains
+
+  !> Write the settings of the coupling to the log.
+  !! @param method Name of the quasi-Newton method.
+  !! @param fname Name of the time series file.
+  subroutine flex_log_settings(this, method, fname)
+    class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
+    character(len=*), intent(in) :: method, fname
+    character(len=LOG_SIZE) :: log_buf
+
+    call neko_log%section('Sub-iteration')
+    write(log_buf, '(A,A)') 'Method          : ', method
+    call neko_log%message(log_buf)
+    write(log_buf, '(A,I0,A,I0)') 'Iterations      : min: ', &
+         this%min_subiter, '   max: ', this%max_subiter
+    call neko_log%message(log_buf)
+    write(log_buf, '(A,ES10.3,A,ES10.3)') 'Tolerance       : rel: ', &
+         this%tol_rel, '   abs: ', this%tol_abs
+    call neko_log%message(log_buf)
+    write(log_buf, '(A,ES10.3)') 'Relaxation      : ', this%relax
+    call neko_log%message(log_buf)
+    write(log_buf, '(A,I0,A,ES10.3)') 'Reuse steps     : ', this%iqn_reuse, &
+         '   filter tolerance: ', this%iqn_filter
+    call neko_log%message(log_buf)
+    if (this%resolved_reduction .gt. 0.0_rp) then
+       write(log_buf, '(A,ES10.3,A,I0)') 'Resolved red.   : ', &
+            this%resolved_reduction, '   stagnation iterations: ', &
+            this%stag_iter
+    else
+       write(log_buf, '(A)') 'Resolved red.   : off'
+    end if
+    call neko_log%message(log_buf)
+    write(log_buf, '(A,L1)') 'Iterate explicit terms          : ', &
+         this%iterate_explicit
+    call neko_log%message(log_buf)
+    write(log_buf, '(A,L1)') 'Stop if unconverged             : ', &
+         this%stop_unconverged
+    call neko_log%message(log_buf)
+    write(log_buf, '(A,I0)') 'Predictor order                 : ', &
+         this%predictor_order
+    call neko_log%message(log_buf)
+    write(log_buf, '(A,L1)') 'Projection in all sub-iterations: ', &
+         this%proj_all
+    call neko_log%message(log_buf)
+    if (this%am_length .gt. 0.0_rp) then
+       write(log_buf, '(A,ES10.3)') 'Added mass length               : ', &
+            this%am_length
+    else
+       write(log_buf, '(A)') 'Added mass length               : off'
+    end if
+    call neko_log%message(log_buf)
+    if (this%solid%bdf_kinematics) then
+       write(log_buf, '(A)') 'Interface velocity / mesh update: BDF2'
+    else
+       write(log_buf, '(A)') 'Interface velocity / mesh update: ' // &
+            'Newmark / Crank-Nicolson'
+    end if
+    call neko_log%message(log_buf)
+    if (this%solid_output_every .gt. 0) then
+       write(log_buf, '(A,A,A,I0,A)') 'Output          : ', fname, &
+            '   solid fld every ', this%solid_output_every, ' steps'
+    else
+       write(log_buf, '(A,A,A)') 'Output          : ', fname, &
+            '   solid fld: off'
+    end if
+    call neko_log%message(log_buf)
+    call neko_log%end_section()
+  end subroutine flex_log_settings
 
   !> Initialise the fluid, the solid, the mesh extension and the interface
   !! transfer.
@@ -391,10 +459,7 @@ contains
        call copy(this%mesh_z_lag(i)%x, this%c_Xh%dof%z%x, n)
     end do
 
-    write(log_buf, '(A,I0,A,ES10.3,A,F6.3)') 'Sub-iterations: max ', &
-         this%max_subiter, '  tolerance ', this%tol_rel, '  relaxation ', &
-         this%relax
-    call neko_log%message(log_buf)
+    call this%log_settings(method, fname)
     call neko_log%end_section()
   end subroutine fluid_flex_init
 

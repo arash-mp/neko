@@ -227,7 +227,7 @@ contains
     type(json_file), intent(inout) :: params
     integer, intent(in) :: lx
     type(file_t) :: msh_file
-    character(len=:), allocatable :: str
+    character(len=:), allocatable :: str, material
     character(len=LOG_SIZE) :: log_buf
     real(kind=rp) :: E, nu
     real(kind=rp), allocatable :: vec(:)
@@ -268,14 +268,7 @@ contains
     this%mat%mu = E / (2.0_rp * (1.0_rp + nu))
     this%mat%lambda = E * nu / ((1.0_rp + nu) * (1.0_rp - 2.0_rp * nu))
 
-    write(log_buf, '(A,A)') 'Material   : ', trim(str)
-    call neko_log%message(log_buf)
-    write(log_buf, '(A,ES13.6,A,ES13.6,A,ES13.6)') 'rho        : ', &
-         this%mat%rho, '  lambda: ', this%mat%lambda, '  mu: ', this%mat%mu
-    call neko_log%message(log_buf)
-    write(log_buf, '(A,I0,A,I0)') 'Elements   : ', this%msh%glb_nelv, &
-         '   lx: ', lx
-    call neko_log%message(log_buf)
+    material = trim(str)
 
     ! Fields
     call this%dx%init(this%dm, 'solid_dx')
@@ -402,6 +395,34 @@ contains
        call json_get(params, 'monitor_point', vec, expected_size = 3)
        call this%setup_monitor(vec)
     end if
+
+    ! Settings
+    write(log_buf, '(A,A)') 'Material        : ', material
+    call neko_log%message(log_buf)
+    write(log_buf, '(A,ES13.6,A,ES13.6,A,ES13.6)') 'rho             : ', &
+         this%mat%rho, '  lambda: ', this%mat%lambda, '  mu: ', this%mat%mu
+    call neko_log%message(log_buf)
+    write(log_buf, '(A,I0,A,I0)') 'Elements        : ', &
+         this%msh%glb_nelv, '   lx: ', lx
+    call neko_log%message(log_buf)
+    if (this%time_scheme .eq. SOLID_GENALPHA) then
+       write(log_buf, '(A,A,A,F5.3)') 'Time scheme     : ', trim(str), &
+            '   rho_infinity: ', this%rho_inf
+    else
+       write(log_buf, '(A,A)') 'Time scheme     : ', trim(str)
+    end if
+    call neko_log%message(log_buf)
+    write(log_buf, '(A,A,A,I0)') 'Linear solver   : cg   preconditioner: ', &
+         trim(this%pc_type), '   projection space: ', this%proj_size
+    call neko_log%message(log_buf)
+    write(log_buf, '(A,I0,A,ES10.3)') '                  max its: ', &
+         this%ksp_max_iter, '   rel. tol: ', this%ksp_rel_tol
+    call neko_log%message(log_buf)
+    write(log_buf, '(A,I0,A,ES10.3,A,ES10.3)') &
+         'Newton          : max its: ', this%newton_max_iter, &
+         '   abs. tol: ', this%newton_abs_tol, '   rel. tol: ', &
+         this%newton_rel_tol
+    call neko_log%message(log_buf)
 
     call neko_log%end_section()
   end subroutine solid_init
