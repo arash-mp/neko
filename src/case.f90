@@ -41,7 +41,8 @@ module case
   use redist, only : redist_mesh
   use output_controller, only : output_controller_t
   use file, only : file_t
-  use utils, only : neko_error, mkdir, filename_split, NEKO_FNAME_LEN
+  use utils, only : neko_error, mkdir, filename_split, filename_suffix, &
+       NEKO_FNAME_LEN
   use mesh, only : mesh_t
   use checkpoint, only: chkp_t
   use time_scheme_controller, only : time_scheme_controller_t
@@ -300,6 +301,30 @@ contains
     call this%chkp%add_time_state(this%time)
     call fluid_scheme_factory(this%fluid, this%msh, lx, fluid_params, &
          numerics_params, this%user, this%chkp, output_boundary)
+
+    ! The flexible FSI scheme keeps its restart state in HDF5 checkpoints
+    ! only
+    call json_get(this%params, 'case.fluid.scheme', string_val)
+    if (trim(string_val) .eq. 'pnpn_fsi_flexible') then
+       call json_get(this%params, 'case.output_checkpoints', logical_val)
+       call json_get_or_default(this%params, 'case.checkpoint_format', &
+            string_val, 'chkp')
+       if ((logical_val .or. &
+            this%params%valid_path('case.job_timelimit')) .and. &
+            trim(string_val) .ne. 'hdf5') then
+          call neko_error('pnpn_fsi_flexible writes HDF5 checkpoints ' // &
+               'only, set case.checkpoint_format to "hdf5"')
+       end if
+       if (this%params%valid_path('case.restart_file')) then
+          call json_get(this%params, 'case.restart_file', string_val)
+          call filename_suffix(string_val, lb_ext)
+          if (trim(lb_ext) .ne. 'h5' .and. &
+               trim(lb_ext) .ne. 'hdf5') then
+             call neko_error('pnpn_fsi_flexible restarts from HDF5 ' // &
+                  'checkpoints only, got ' // trim(string_val))
+          end if
+       end if
+    end if
 
 
     !

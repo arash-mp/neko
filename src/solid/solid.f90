@@ -37,7 +37,7 @@
 !! generalized-alpha (Chung and Hulbert, 1993), and a Newton loop around a
 !! coupled CG solve in space. CPU only.
 module solid
-  use num_types, only : rp, dp
+  use num_types, only : rp, dp, i8
   use json_module, only : json_file
   use json_utils, only : json_get, json_get_or_default, json_extract_item
   use mesh, only : mesh_t
@@ -47,6 +47,7 @@ module solid
   use coefs, only : coef_t
   use field, only : field_t
   use field_list, only : field_list_t
+  use checkpoint_payload, only : checkpoint_payload_t
   use file, only : file_t
   use fld_file, only : fld_file_t
   use zero_dirichlet, only : zero_dirichlet_t
@@ -114,6 +115,9 @@ module solid
      real(kind=rp) :: dt_trial = 0.0_rp
      real(kind=rp) :: dt_prev = 0.0_rp
      integer :: n_commit = 0
+     !> dt_prev, n_commit and the time scheme as reals, the form in which a
+     !! checkpoint holds them.
+     real(kind=rp) :: chkp_state(3) = 0.0_rp
      !> Generalized-alpha: internal force minus load of the trial state and
      !! of the committed state, element-local.
      real(kind=rp), allocatable :: sx(:), sy(:), sz(:)
@@ -196,6 +200,9 @@ module solid
      procedure, pass(this) :: solve_static => solid_solve_static
      procedure, pass(this) :: commit => solid_commit
      procedure, pass(this) :: bdf_coeffs => solid_bdf_coeffs
+     procedure, pass(this) :: register_checkpoint => &
+          solid_register_checkpoint
+     procedure, pass(this) :: restart => solid_restart
      procedure, pass(this) :: set_interface_stress => &
           solid_set_interface_stress
      procedure, pass(this) :: set_interface_robin => &
@@ -1092,7 +1099,74 @@ contains
     this%acx_n%x = this%acx%x
     this%acy_n%x = this%acy%x
     this%acz_n%x = this%acz%x
+    this%chkp_state(1) = this%dt_prev
+    this%chkp_state(2) = real(this%n_commit, kind=rp)
   end subroutine solid_commit
+
+  !> Register the committed state for checkpointing.
+  !! @details The arrays are distributed over the ranks like the elements
+  !! of the solid mesh, so the file is ordered by the global element number
+  !! and does not depend on the number of ranks.
+  !! @param payload Checkpoint payload that receives the arrays.
+  subroutine solid_register_checkpoint(this, payload)
+    class(solid_t), target, intent(inout) :: this
+    type(checkpoint_payload_t), intent(inout) :: payload
+    integer(kind=i8) :: nglb, offset
+
+    nglb = int(this%msh%glb_nelv, i8) * int(this%Xh%lxyz, i8)
+    offset = int(this%msh%offset_el, i8) * int(this%Xh%lxyz, i8)
+
+    call payload%add_array('solid_dx_n', this%dx_n%x, nglb, offset)
+    call payload%add_array('solid_dy_n', this%dy_n%x, nglb, offset)
+    call payload%add_array('solid_dz_n', this%dz_n%x, nglb, offset)
+    call payload%add_array('solid_vx_n', this%vx_n%x, nglb, offset)
+    call payload%add_array('solid_vy_n', this%vy_n%x, nglb, offset)
+    call payload%add_array('solid_vz_n', this%vz_n%x, nglb, offset)
+    call payload%add_array('solid_acx_n', this%acx_n%x, nglb, offset)
+    call payload%add_array('solid_acy_n', this%acy_n%x, nglb, offset)
+    call payload%add_array('solid_acz_n', this%acz_n%x, nglb, offset)
+    call payload%add_array('solid_dx_nm', this%dx_nm%x, nglb, offset)
+    call payload%add_array('solid_dy_nm', this%dy_nm%x, nglb, offset)
+    call payload%add_array('solid_dz_nm', this%dz_nm%x, nglb, offset)
+    call payload%add_array('solid_vx_nm', this%vx_nm%x, nglb, offset)
+    call payload%add_array('solid_vy_nm', this%vy_nm%x, nglb, offset)
+    call payload%add_array('solid_vz_nm', this%vz_nm%x, nglb, offset)
+    if (this%time_scheme .eq. SOLID_GENALPHA) then
+       call payload%add_array('solid_sx_n', this%sx_n, nglb, offset)
+       call payload%add_array('solid_sy_n', this%sy_n, nglb, offset)
+       call payload%add_array('solid_sz_n', this%sz_n, nglb, offset)
+    end if
+    this%chkp_state(3) = real(this%time_scheme, kind=rp)
+    call payload%add_array('solid_state', this%chkp_state, &
+         replicated = .true.)
+  end subroutine solid_register_checkpoint
+
+  !> Continue from the committed state read from a checkpoint.
+  subroutine solid_restart(this)
+    class(solid_t), intent(inout) :: this
+
+    if (nint(this%chkp_state(3)) .ne. this%time_scheme) then
+       call neko_error('solid: the checkpoint was written with another ' // &
+            'time scheme')
+    end if
+    this%dt_prev = this%chkp_state(1)
+    this%n_commit = nint(this%chkp_state(2))
+
+    this%dx%x = this%dx_n%x
+    this%dy%x = this%dy_n%x
+    this%dz%x = this%dz_n%x
+    this%vx%x = this%vx_n%x
+    this%vy%x = this%vy_n%x
+    this%vz%x = this%vz_n%x
+    this%acx%x = this%acx_n%x
+    this%acy%x = this%acy_n%x
+    this%acz%x = this%acz_n%x
+
+    ! Displacement gradient of this state, which the interface load of the
+    ! next solve is formed with
+    call solid_internal_force(this%rx, this%ry, this%rz, this%H, &
+         this%dx%x, this%dy%x, this%dz%x, this%mat, this%coef)
+  end subroutine solid_restart
 
   !> Set the interface load from the Cauchy stress of the fluid.
   !! @details The load on the solid is \f$ \sigma_f \, n \, da \f$ with n

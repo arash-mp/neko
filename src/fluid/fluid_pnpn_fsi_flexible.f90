@@ -39,7 +39,7 @@
 !! mesh is integrated with the rule that gives the velocity the solid hands
 !! over, so the fluid interface follows the solid exactly: Crank-Nicolson
 !! for the Newmark solid, BDF2 for the BDF2 and generalized-alpha solids.
-!! CPU only, no restart.
+!! CPU only. Restart from HDF5 checkpoints only.
 module fluid_pnpn_fsi_flexible
   use fluid_pnpn, only : fluid_pnpn_t
   use solid, only : solid_t
@@ -49,7 +49,7 @@ module fluid_pnpn_fsi_flexible
   use field, only : field_t
   use field_math, only : field_copy, field_rzero
   use operators, only : strain_rate
-  use num_types, only : rp, dp
+  use num_types, only : rp, dp, i8
   use neko_config, only : NEKO_BCKND_DEVICE
   use time_state, only : time_state_t
   use time_step_controller, only : time_step_controller_t
@@ -61,11 +61,13 @@ module fluid_pnpn_fsi_flexible
   use mesh, only : mesh_t
   use user_intf, only : user_t
   use checkpoint, only : chkp_t
+  use checkpoint_payload, only : checkpoint_payload_t
   use math, only : copy, glsc3
-  use comm, only : pe_rank
+  use comm, only : pe_rank, NEKO_COMM
   use file, only : file_t
   use vector, only : vector_t
-  use mpi_f08, only : MPI_Wtime
+  use mpi_f08, only : MPI_Wtime, MPI_Exscan, MPI_Allreduce, MPI_INTEGER8, &
+       MPI_SUM
   implicit none
   private
 
@@ -177,6 +179,15 @@ module fluid_pnpn_fsi_flexible
      type(field_t) :: ue_ref, ve_ref, we_ref
      !> Mesh coordinates at the old time level.
      type(field_t) :: mesh_x_lag(2), mesh_y_lag(2), mesh_z_lag(2)
+     !> Checkpoint copies of the data that is not held in a form a
+     !! checkpoint can store. chkp_state: the counters and the time steps of
+     !! the histories as reals, the same on every rank. chkp_if: the
+     !! interface histories (velocities of the last steps and quasi-Newton
+     !! columns) with the interface node as the last index. The interface
+     !! nodes follow the element order, so the file is ordered by the
+     !! global element number and does not depend on the number of ranks.
+     real(kind=rp), allocatable :: chkp_state(:)
+     real(kind=rp), allocatable :: chkp_if(:, :)
    contains
      procedure, pass(this) :: init => fluid_flex_init
      procedure, pass(this) :: step => fluid_flex_step
@@ -197,6 +208,9 @@ module fluid_pnpn_fsi_flexible
      procedure, pass(this), private :: interface_dot => flex_interface_dot
      procedure, pass(this), private :: iqn_update => flex_iqn_update
      procedure, pass(this), private :: iqn_end_step => flex_iqn_end_step
+     procedure, pass(this), private :: chkp_register => flex_chkp_register
+     procedure, pass(this), private :: chkp_pack => flex_chkp_pack
+     procedure, pass(this), private :: chkp_unpack => flex_chkp_unpack
   end type fluid_pnpn_fsi_flex_t
 
 contains
@@ -451,24 +465,178 @@ contains
     call this%ve_ref%init(this%dm_Xh, 've_ref')
     call this%we_ref%init(this%dm_Xh, 'we_ref')
     do i = 1, 2
-       call this%mesh_x_lag(i)%init(this%dm_Xh, 'fsi_mesh_x_lag')
-       call this%mesh_y_lag(i)%init(this%dm_Xh, 'fsi_mesh_y_lag')
-       call this%mesh_z_lag(i)%init(this%dm_Xh, 'fsi_mesh_z_lag')
+       write(log_buf, '(I0)') i
+       call this%mesh_x_lag(i)%init(this%dm_Xh, 'fsi_mesh_x_lag' // &
+            trim(log_buf))
+       call this%mesh_y_lag(i)%init(this%dm_Xh, 'fsi_mesh_y_lag' // &
+            trim(log_buf))
+       call this%mesh_z_lag(i)%init(this%dm_Xh, 'fsi_mesh_z_lag' // &
+            trim(log_buf))
        call copy(this%mesh_x_lag(i)%x, this%c_Xh%dof%x%x, n)
        call copy(this%mesh_y_lag(i)%x, this%c_Xh%dof%y%x, n)
        call copy(this%mesh_z_lag(i)%x, this%c_Xh%dof%z%x, n)
     end do
 
+    call this%chkp_register()
+
     call this%log_settings(method, fname)
     call neko_log%end_section()
   end subroutine fluid_flex_init
 
-  !> Restart is not implemented.
+  !> Register the state of the coupling for checkpointing, next to what
+  !! the fluid scheme and the ALE manager register (fluid fields and their
+  !! histories, mesh coordinates, mesh velocity, mass matrix history).
+  subroutine flex_chkp_register(this)
+    class(fluid_pnpn_fsi_flex_t), target, intent(inout) :: this
+    type(checkpoint_payload_t), pointer :: payload
+    integer(kind=i8) :: n_f, n_f_before, n_f_glb, m
+    integer :: maxcol, ierr
+
+    ! Column sets: quasi-Newton V and W, and with iqn_imvj the Jacobian
+    ! columns W and Z
+    maxcol = this%max_subiter * (this%iqn_reuse + 1)
+    m = 9 + 3 * maxcol * merge(4, 2, this%imvj)
+    allocate(this%chkp_if(m, this%ale%bc_moving%msk(0)))
+    allocate(this%chkp_state(8 + 2 * this%iqn_reuse))
+    this%chkp_if = 0.0_rp
+    this%chkp_state = 0.0_rp
+
+    ! Position of the interface nodes of this rank among all of them
+    n_f = int(this%ale%bc_moving%msk(0), i8)
+    n_f_before = 0_i8
+    call MPI_Exscan(n_f, n_f_before, 1, MPI_INTEGER8, MPI_SUM, NEKO_COMM, &
+         ierr)
+    if (pe_rank .eq. 0) n_f_before = 0_i8
+    call MPI_Allreduce(n_f, n_f_glb, 1, MPI_INTEGER8, MPI_SUM, NEKO_COMM, &
+         ierr)
+
+    payload => this%chkp%add_payload("fsi_flexible")
+    ! x^{n-1}; x^n is the mesh of the ALE payload
+    call payload%add_field(this%mesh_x_lag(2))
+    call payload%add_field(this%mesh_y_lag(2))
+    call payload%add_field(this%mesh_z_lag(2))
+    call this%solid%register_checkpoint(payload)
+    call payload%add_array('interface_history', this%chkp_if, &
+         m * n_f_glb, m * n_f_before)
+    call payload%add_array('state', this%chkp_state, replicated = .true.)
+  end subroutine flex_chkp_register
+
+  !> Copy the counters and the interface histories to their checkpoint
+  !! form. Called at the end of every step.
+  subroutine flex_chkp_pack(this)
+    class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
+    integer :: i, j, c, o, r, maxcol, ncol
+
+    r = this%iqn_reuse + 1
+    maxcol = this%max_subiter * r
+    this%chkp_state(1) = real(this%solid_output_count, kind=rp)
+    this%chkp_state(2) = real(this%n_hist, kind=rp)
+    this%chkp_state(3:5) = this%dt_hist
+    this%chkp_state(6) = real(this%iqn_nsteps, kind=rp)
+    this%chkp_state(7:6 + r) = real(this%iqn_step_cols, kind=rp)
+    if (this%imvj) then
+       this%chkp_state(7 + r) = real(this%mvj_nsteps, kind=rp)
+       this%chkp_state(8 + r:7 + 2 * r) = real(this%mvj_step_cols, kind=rp)
+    end if
+
+    do i = 1, size(this%chkp_if, 2)
+       do j = 1, 3
+          this%chkp_if(3 * j - 2:3 * j, i) = this%vs_hist(i, :, j)
+       end do
+    end do
+    ncol = sum(this%iqn_step_cols(1:this%iqn_nsteps))
+    do j = 1, ncol
+       o = 9 + 3 * (j - 1)
+       do c = 1, 3
+          this%chkp_if(o + c, :) = this%iqn_v(:, c, j)
+          this%chkp_if(o + 3 * maxcol + c, :) = this%iqn_w(:, c, j)
+       end do
+    end do
+    if (this%imvj) then
+       ncol = sum(this%mvj_step_cols(1:this%mvj_nsteps))
+       do j = 1, ncol
+          o = 9 + 6 * maxcol + 3 * (j - 1)
+          do c = 1, 3
+             this%chkp_if(o + c, :) = this%mvj_w(:, c, j)
+             this%chkp_if(o + 3 * maxcol + c, :) = this%mvj_z(:, c, j)
+          end do
+       end do
+    end if
+  end subroutine flex_chkp_pack
+
+  !> Inverse of chkp_pack, after a checkpoint was read.
+  subroutine flex_chkp_unpack(this)
+    class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
+    integer :: i, j, c, o, r, maxcol, ncol
+
+    r = this%iqn_reuse + 1
+    maxcol = this%max_subiter * r
+    this%solid_output_count = nint(this%chkp_state(1))
+    this%n_hist = nint(this%chkp_state(2))
+    this%dt_hist = this%chkp_state(3:5)
+    this%iqn_nsteps = nint(this%chkp_state(6))
+    this%iqn_step_cols = nint(this%chkp_state(7:6 + r))
+    if (this%imvj) then
+       this%mvj_nsteps = nint(this%chkp_state(7 + r))
+       this%mvj_step_cols = nint(this%chkp_state(8 + r:7 + 2 * r))
+    end if
+
+    do i = 1, size(this%chkp_if, 2)
+       do j = 1, 3
+          this%vs_hist(i, :, j) = this%chkp_if(3 * j - 2:3 * j, i)
+       end do
+    end do
+    ncol = sum(this%iqn_step_cols(1:this%iqn_nsteps))
+    do j = 1, ncol
+       o = 9 + 3 * (j - 1)
+       do c = 1, 3
+          this%iqn_v(:, c, j) = this%chkp_if(o + c, :)
+          this%iqn_w(:, c, j) = this%chkp_if(o + 3 * maxcol + c, :)
+       end do
+    end do
+    if (this%imvj) then
+       ncol = sum(this%mvj_step_cols(1:this%mvj_nsteps))
+       do j = 1, ncol
+          o = 9 + 6 * maxcol + 3 * (j - 1)
+          do c = 1, 3
+             this%mvj_w(:, c, j) = this%chkp_if(o + c, :)
+             this%mvj_z(:, c, j) = this%chkp_if(o + 3 * maxcol + c, :)
+          end do
+       end do
+    end if
+  end subroutine flex_chkp_unpack
+
+  !> Continue from a checkpoint. The fluid scheme restores the fluid and
+  !! the mesh with its metrics; the checkpoint reader has filled the arrays
+  !! registered in chkp_register.
   subroutine fluid_flex_restart(this, chkp)
     class(fluid_pnpn_fsi_flex_t), target, intent(inout) :: this
     type(chkp_t), intent(inout) :: chkp
+    integer :: i, k, n
 
-    call neko_error("pnpn_fsi_flexible: restart is not implemented")
+    call this%fluid_pnpn_t%restart(chkp)
+
+    ! x^n is the mesh of the checkpoint
+    n = this%dm_Xh%size()
+    call copy(this%mesh_x_lag(1)%x, this%c_Xh%dof%x%x, n)
+    call copy(this%mesh_y_lag(1)%x, this%c_Xh%dof%y%x, n)
+    call copy(this%mesh_z_lag(1)%x, this%c_Xh%dof%z%x, n)
+
+    call this%solid%restart()
+    call this%chkp_unpack()
+
+    ! The interface moves with the solid velocity of the last accepted step
+    this%vs = this%vs_hist(:, :, 1)
+    do i = 1, this%ale%bc_moving%msk(0)
+       k = this%ale%bc_moving%msk(i)
+       this%vg_x%x(k, 1, 1, 1) = this%vs(i, 1)
+       this%vg_y%x(k, 1, 1, 1) = this%vs(i, 2)
+       this%vg_z%x(k, 1, 1, 1) = this%vs(i, 3)
+    end do
+
+    ! The time series continues in the existing file
+    call this%results_file%set_overwrite(.false.)
+    call this%results_file%set_header('')
   end subroutine fluid_flex_restart
 
   !> Weighted inner product of two interface vectors, each interface node
@@ -1099,6 +1267,8 @@ contains
           this%solid_output_count = this%solid_output_count + 1
        end if
     end if
+
+    call this%chkp_pack()
   end subroutine fluid_flex_step
 
   !> Destructor.
@@ -1116,6 +1286,8 @@ contains
     if (allocated(this%vs)) deallocate(this%vs)
     if (allocated(this%vs_prev)) deallocate(this%vs_prev)
     if (allocated(this%vs_hist)) deallocate(this%vs_hist)
+    if (allocated(this%chkp_state)) deallocate(this%chkp_state)
+    if (allocated(this%chkp_if)) deallocate(this%chkp_if)
     if (allocated(this%dvg)) deallocate(this%dvg)
     if (allocated(this%iqn_v)) deallocate(this%iqn_v)
     if (allocated(this%iqn_w)) deallocate(this%iqn_w)
