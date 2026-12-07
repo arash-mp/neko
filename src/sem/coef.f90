@@ -642,7 +642,10 @@ contains
        deallocate(this%mult)
     end if
 
-    if (associated(this%Blag) .and. &
+    ! A zero-sized Blag or Blaglag (a rank without elements) always shares
+    ! the memory of B, but associated() is false for zero-sized arrays, so
+    ! the size is tested as well.
+    if (associated(this%Blag) .and. size(this%Blag) .gt. 0 .and. &
          .not. associated(this%Blag, this%B)) then
        if (c_associated(this%Blag_d) .and. &
             .not. c_associated(this%Blag_d, this%B_d)) then
@@ -652,7 +655,7 @@ contains
     end if
     nullify(this%Blag)
 
-    if (associated(this%Blaglag) .and. &
+    if (associated(this%Blaglag) .and. size(this%Blaglag) .gt. 0 .and. &
          .not. associated(this%Blaglag, this%B)) then
        if (c_associated(this%Blaglag_d) .and. &
             .not. c_associated(this%Blaglag_d, this%B_d)) then
