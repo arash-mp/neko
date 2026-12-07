@@ -33,8 +33,9 @@
 !
 !> Elastic solid solver.
 !! @details Displacement-based, total Lagrangian spectral element solver on
-!! its own mesh. Newmark (constant average acceleration) in time and a
-!! Newton loop around a coupled CG solve in space. CPU only.
+!! its own mesh. In time Newmark (constant average acceleration), BDF2 or
+!! generalized-alpha (Chung and Hulbert, 1993), and a Newton loop around a
+!! coupled CG solve in space. CPU only.
 module solid
   use num_types, only : rp, dp
   use json_module, only : json_file
@@ -66,6 +67,11 @@ module solid
   implicit none
   private
 
+  !> Time schemes of the dynamic solve.
+  integer, parameter, public :: SOLID_NEWMARK = 1
+  integer, parameter, public :: SOLID_BDF2 = 2
+  integer, parameter, public :: SOLID_GENALPHA = 3
+
   !> Holder of one scalar preconditioner.
   type :: solid_pc_t
      class(pc_t), allocatable :: pc
@@ -89,6 +95,29 @@ module solid
      type(field_t) :: dx_n, dy_n, dz_n
      type(field_t) :: vx_n, vy_n, vz_n
      type(field_t) :: acx_n, acy_n, acz_n
+     !> Time scheme: SOLID_NEWMARK, SOLID_BDF2 or SOLID_GENALPHA.
+     integer :: time_scheme = SOLID_NEWMARK
+     !> Spectral radius at infinite frequency of the generalized-alpha
+     !! scheme, 1 for no damping, 0 for the strongest.
+     real(kind=rp) :: rho_inf = 1.0_rp
+     !> The velocity handed to the fluid and the mesh position follow BDF2
+     !! of the displacement (BDF2 and generalized-alpha) instead of the
+     !! Newmark velocity with a Crank-Nicolson position.
+     logical :: bdf_kinematics = .false.
+     !> Velocity of the trial state handed to the fluid.
+     type(field_t) :: vfx, vfy, vfz
+     !> Committed displacement and velocity one level older, the time step
+     !! of the last trial and of the last committed step, and the number of
+     !! committed steps.
+     type(field_t) :: dx_nm, dy_nm, dz_nm
+     type(field_t) :: vx_nm, vy_nm, vz_nm
+     real(kind=rp) :: dt_trial = 0.0_rp
+     real(kind=rp) :: dt_prev = 0.0_rp
+     integer :: n_commit = 0
+     !> Generalized-alpha: internal force minus load of the trial state and
+     !! of the committed state, element-local.
+     real(kind=rp), allocatable :: sx(:), sy(:), sz(:)
+     real(kind=rp), allocatable :: sx_n(:), sy_n(:), sz_n(:)
      !> Newton increment.
      type(field_t) :: ddx, ddy, ddz
      !> Displacement gradient of the trial state at every node.
@@ -166,6 +195,7 @@ module solid
      procedure, pass(this) :: solve_trial => solid_solve_trial
      procedure, pass(this) :: solve_static => solid_solve_static
      procedure, pass(this) :: commit => solid_commit
+     procedure, pass(this) :: bdf_coeffs => solid_bdf_coeffs
      procedure, pass(this) :: set_interface_stress => &
           solid_set_interface_stress
      procedure, pass(this) :: set_interface_robin => &
@@ -264,6 +294,15 @@ contains
     call this%vy_n%init(this%dm, 'solid_vy_n')
     call this%vz_n%init(this%dm, 'solid_vz_n')
     call this%acx_n%init(this%dm, 'solid_acx_n')
+    call this%vfx%init(this%dm, 'solid_vfx')
+    call this%vfy%init(this%dm, 'solid_vfy')
+    call this%vfz%init(this%dm, 'solid_vfz')
+    call this%dx_nm%init(this%dm, 'solid_dx_nm')
+    call this%dy_nm%init(this%dm, 'solid_dy_nm')
+    call this%dz_nm%init(this%dm, 'solid_dz_nm')
+    call this%vx_nm%init(this%dm, 'solid_vx_nm')
+    call this%vy_nm%init(this%dm, 'solid_vy_nm')
+    call this%vz_nm%init(this%dm, 'solid_vz_nm')
     call this%acy_n%init(this%dm, 'solid_acy_n')
     call this%acz_n%init(this%dm, 'solid_acz_n')
     call this%ddx%init(this%dm, 'solid_ddx')
@@ -324,6 +363,31 @@ contains
     call json_get_or_default(params, 'newton.relative_tolerance', &
          this%newton_rel_tol, 1.0e-8_rp)
     call json_get_or_default(params, 'load_steps', this%load_steps, 1)
+    call json_get_or_default(params, 'time_scheme', str, 'newmark')
+    select case (str)
+    case ('newmark')
+       this%time_scheme = SOLID_NEWMARK
+    case ('bdf2')
+       this%time_scheme = SOLID_BDF2
+    case ('generalized_alpha')
+       this%time_scheme = SOLID_GENALPHA
+       call json_get(params, 'rho_infinity', this%rho_inf)
+       if (this%rho_inf .lt. 0.0_rp .or. this%rho_inf .gt. 1.0_rp) then
+          call neko_error('solid: rho_infinity must be between 0 and 1')
+       end if
+       n = this%dm%size()
+       allocate(this%sx(n), this%sy(n), this%sz(n))
+       allocate(this%sx_n(n), this%sy_n(n), this%sz_n(n))
+       this%sx = 0.0_rp
+       this%sy = 0.0_rp
+       this%sz = 0.0_rp
+       this%sx_n = 0.0_rp
+       this%sy_n = 0.0_rp
+       this%sz_n = 0.0_rp
+    case default
+       call neko_error('solid: unknown time_scheme ' // trim(str))
+    end select
+    this%bdf_kinematics = this%time_scheme .ne. SOLID_NEWMARK
 
     ! Coefficients of the scalar Helmholtz operator that the preconditioner
     ! approximates. The mass term is set when the preconditioner is built.
@@ -635,7 +699,26 @@ contains
     call solid_internal_force(this%rx, this%ry, this%rz, this%H, &
          this%dx%x, this%dy%x, this%dz%x, this%mat, this%coef)
 
-    if (dynamic) then
+    if (dynamic .and. this%time_scheme .eq. SOLID_GENALPHA) then
+       ! Generalized-alpha, divided by 1 - alpha_f:
+       ! M ((2 - rho_inf) a^{n+1} + (2 rho_inf - 1) a^n)
+       ! + (P - f)^{n+1} + rho_inf (P - f)^n = 0
+       this%sx = this%rx - load_factor * (this%fdead_x + this%fif_x)
+       this%sy = this%ry - load_factor * (this%fdead_y + this%fif_y)
+       this%sz = this%rz - load_factor * (this%fdead_z + this%fif_z)
+       this%rx = this%rx + this%rho_inf * this%sx_n + &
+            this%mat%rho * reshape(this%coef%B, [n]) * &
+            reshape((2.0_rp - this%rho_inf) * this%acx%x + &
+            (2.0_rp * this%rho_inf - 1.0_rp) * this%acx_n%x, [n])
+       this%ry = this%ry + this%rho_inf * this%sy_n + &
+            this%mat%rho * reshape(this%coef%B, [n]) * &
+            reshape((2.0_rp - this%rho_inf) * this%acy%x + &
+            (2.0_rp * this%rho_inf - 1.0_rp) * this%acy_n%x, [n])
+       this%rz = this%rz + this%rho_inf * this%sz_n + &
+            this%mat%rho * reshape(this%coef%B, [n]) * &
+            reshape((2.0_rp - this%rho_inf) * this%acz%x + &
+            (2.0_rp * this%rho_inf - 1.0_rp) * this%acz_n%x, [n])
+    else if (dynamic) then
        this%rx = this%rx + this%mat%rho * reshape(this%coef%B, [n]) * &
             reshape(this%acx%x, [n])
        this%ry = this%ry + this%mat%rho * reshape(this%coef%B, [n]) * &
@@ -743,14 +826,14 @@ contains
 
   !> Newton iteration on the trial displacement.
   !! @param dt Time step, unused for a static problem.
-  !! @param dynamic Newmark dynamics if true, statics otherwise.
+  !! @param dynamic Dynamics with the time scheme if true, statics otherwise.
   !! @param load_factor Scaling of the external loads.
   subroutine solid_newton(this, dt, dynamic, load_factor)
     class(solid_t), intent(inout), target :: this
     real(kind=rp), intent(in) :: dt
     logical, intent(in) :: dynamic
     real(kind=rp), intent(in) :: load_factor
-    real(kind=rp) :: rnorm, fnorm, c0, newton_tol
+    real(kind=rp) :: rnorm, fnorm, c0, newton_tol, b(0:2), beta, gamma
     integer :: it, n, cg_iter
     logical :: converged
     character(len=LOG_SIZE) :: log_buf
@@ -768,22 +851,69 @@ contains
     fnorm = this%norm(this%rx, this%ry, this%rz)
 
     c0 = 0.0_rp
-    if (dynamic) c0 = 4.0_rp / dt**2
+    if (dynamic) then
+       this%dt_trial = dt
+       b = this%bdf_coeffs(dt)
+       select case (this%time_scheme)
+       case (SOLID_NEWMARK)
+          c0 = 4.0_rp / dt**2
+       case (SOLID_BDF2)
+          c0 = (b(0) / dt)**2
+       case (SOLID_GENALPHA)
+          ! Chung and Hulbert (1993), written with rho_infinity
+          beta = 1.0_rp / (1.0_rp + this%rho_inf)**2
+          gamma = (3.0_rp - this%rho_inf) / (2.0_rp * (1.0_rp + this%rho_inf))
+          c0 = (2.0_rp - this%rho_inf) / (beta * dt**2)
+          if (this%robin) call neko_error('solid: the Robin interface ' // &
+               'term is not available with generalized_alpha')
+       end select
+    end if
 
     ! Tangent operator and its preconditioner
     this%tangent%mass_coef = c0
-    ! Robin term: dv/dd = 2 / dt for the Newmark scheme
+    ! Robin term: dv/dd = 2 / dt for the Newmark scheme, b0 / dt for BDF2
     nullify(this%tangent%bdry)
     if (dynamic .and. this%robin) then
        this%tangent%bdry => this%rob_diag
        this%tangent%bdry_coef = 2.0_rp / dt
+       if (this%time_scheme .eq. SOLID_BDF2) then
+          this%tangent%bdry_coef = b(0) / dt
+       end if
     end if
     if (c0 .ne. this%pc_mass_coef) call this%pc_build(c0)
 
     this%last_ksp_iter = 0
     converged = .false.
     do it = 1, this%newton_max_iter + 1
-       if (dynamic) then
+       if (dynamic .and. this%time_scheme .eq. SOLID_GENALPHA) then
+          ! Newmark relations with the beta and gamma of generalized-alpha
+          this%acx%x = (this%dx%x - this%dx_n%x - dt * this%vx_n%x) / &
+               (beta * dt**2) - (0.5_rp / beta - 1.0_rp) * this%acx_n%x
+          this%acy%x = (this%dy%x - this%dy_n%x - dt * this%vy_n%x) / &
+               (beta * dt**2) - (0.5_rp / beta - 1.0_rp) * this%acy_n%x
+          this%acz%x = (this%dz%x - this%dz_n%x - dt * this%vz_n%x) / &
+               (beta * dt**2) - (0.5_rp / beta - 1.0_rp) * this%acz_n%x
+          this%vx%x = this%vx_n%x + dt * ((1.0_rp - gamma) * this%acx_n%x + &
+               gamma * this%acx%x)
+          this%vy%x = this%vy_n%x + dt * ((1.0_rp - gamma) * this%acy_n%x + &
+               gamma * this%acy%x)
+          this%vz%x = this%vz_n%x + dt * ((1.0_rp - gamma) * this%acz_n%x + &
+               gamma * this%acz%x)
+       else if (dynamic .and. this%time_scheme .eq. SOLID_BDF2) then
+          ! BDF2 for the velocity and for the acceleration
+          this%vx%x = (b(0) * this%dx%x + b(1) * this%dx_n%x + &
+               b(2) * this%dx_nm%x) / dt
+          this%vy%x = (b(0) * this%dy%x + b(1) * this%dy_n%x + &
+               b(2) * this%dy_nm%x) / dt
+          this%vz%x = (b(0) * this%dz%x + b(1) * this%dz_n%x + &
+               b(2) * this%dz_nm%x) / dt
+          this%acx%x = (b(0) * this%vx%x + b(1) * this%vx_n%x + &
+               b(2) * this%vx_nm%x) / dt
+          this%acy%x = (b(0) * this%vy%x + b(1) * this%vy_n%x + &
+               b(2) * this%vy_nm%x) / dt
+          this%acz%x = (b(0) * this%vz%x + b(1) * this%vz_n%x + &
+               b(2) * this%vz_nm%x) / dt
+       else if (dynamic) then
           ! Newmark, beta = 1/4, gamma = 1/2
           this%acx%x = c0 * (this%dx%x - this%dx_n%x) - &
                (4.0_rp / dt) * this%vx_n%x - this%acx_n%x
@@ -852,6 +982,20 @@ contains
             ' load norm ', fnorm
        call neko_error(trim(log_buf))
     end if
+
+    ! Velocity handed to the fluid
+    if (dynamic .and. this%time_scheme .eq. SOLID_GENALPHA) then
+       this%vfx%x = (b(0) * this%dx%x + b(1) * this%dx_n%x + &
+            b(2) * this%dx_nm%x) / dt
+       this%vfy%x = (b(0) * this%dy%x + b(1) * this%dy_n%x + &
+            b(2) * this%dy_nm%x) / dt
+       this%vfz%x = (b(0) * this%dz%x + b(1) * this%dz_n%x + &
+            b(2) * this%dz_nm%x) / dt
+    else if (dynamic) then
+       this%vfx%x = this%vx%x
+       this%vfy%x = this%vy%x
+       this%vfz%x = this%vz%x
+    end if
   end subroutine solid_newton
 
   !> Solve for the trial state at the new time level, starting from the
@@ -880,9 +1024,43 @@ contains
     end do
   end subroutine solid_solve_static
 
+  !> Coefficients of the time derivative at the new level,
+  !! \f$ \dot y^{n+1} = (b_0 y^{n+1} + b_1 y^n + b_2 y^{n-1}) / \Delta t \f$,
+  !! second order for a time step that may differ from the last one, first
+  !! order in the first step.
+  !! @param dt Time step to the new level.
+  function solid_bdf_coeffs(this, dt) result(b)
+    class(solid_t), intent(in) :: this
+    real(kind=rp), intent(in) :: dt
+    real(kind=rp) :: b(0:2), r
+
+    if (this%n_commit .eq. 0) then
+       b = [1.0_rp, -1.0_rp, 0.0_rp]
+    else
+       r = dt / this%dt_prev
+       b(0) = (1.0_rp + 2.0_rp * r) / (1.0_rp + r)
+       b(1) = -(1.0_rp + r)
+       b(2) = r**2 / (1.0_rp + r)
+    end if
+  end function solid_bdf_coeffs
+
   !> Accept the trial state as the new committed state.
   subroutine solid_commit(this)
     class(solid_t), intent(inout) :: this
+
+    this%dx_nm%x = this%dx_n%x
+    this%dy_nm%x = this%dy_n%x
+    this%dz_nm%x = this%dz_n%x
+    this%vx_nm%x = this%vx_n%x
+    this%vy_nm%x = this%vy_n%x
+    this%vz_nm%x = this%vz_n%x
+    this%dt_prev = this%dt_trial
+    this%n_commit = this%n_commit + 1
+    if (this%time_scheme .eq. SOLID_GENALPHA) then
+       this%sx_n = this%sx
+       this%sy_n = this%sy
+       this%sz_n = this%sz
+    end if
 
     this%dx_n%x = this%dx%x
     this%dy_n%x = this%dy%x
@@ -1057,6 +1235,17 @@ contains
     call this%vy_n%free()
     call this%vz_n%free()
     call this%acx_n%free()
+    call this%vfx%free()
+    call this%vfy%free()
+    call this%vfz%free()
+    if (allocated(this%sx)) deallocate(this%sx, this%sy, this%sz)
+    if (allocated(this%sx_n)) deallocate(this%sx_n, this%sy_n, this%sz_n)
+    call this%dx_nm%free()
+    call this%dy_nm%free()
+    call this%dz_nm%free()
+    call this%vx_nm%free()
+    call this%vy_nm%free()
+    call this%vz_nm%free()
     call this%acy_n%free()
     call this%acz_n%free()
     call this%ddx%free()

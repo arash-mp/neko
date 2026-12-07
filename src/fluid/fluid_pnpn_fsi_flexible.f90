@@ -36,13 +36,15 @@
 !! of the solid on the interface, the solid receives the Cauchy stress of
 !! the fluid. The interface velocity is updated with the interface
 !! quasi-Newton method IQN-ILS (Degroote, Bathe and Vierendeels, 2009). The
-!! solid is integrated with Newmark and the mesh with Crank-Nicolson, which
-!! are the same trapezoidal rule, so the fluid interface follows the solid
-!! exactly. CPU only, no restart.
+!! mesh is integrated with the rule that gives the velocity the solid hands
+!! over, so the fluid interface follows the solid exactly: Crank-Nicolson
+!! for the Newmark solid, BDF2 for the BDF2 and generalized-alpha solids.
+!! CPU only, no restart.
 module fluid_pnpn_fsi_flexible
   use fluid_pnpn, only : fluid_pnpn_t
   use solid, only : solid_t
   use ale_mesh_extension, only : ale_mesh_extension_t
+  use ale_routines_cpu, only : update_ale_mesh_bdf_cpu
   use global_interpolation, only : global_interpolation_t
   use field, only : field_t
   use field_math, only : field_copy, field_rzero
@@ -157,6 +159,11 @@ module fluid_pnpn_fsi_flexible
      !> Use the pressure and velocity projection spaces in all
      !! sub-iterations, not only in the first one of a step.
      logical :: proj_all
+     !> From the second sub-iteration on, evaluate the terms that the fluid
+     !! scheme extrapolates in time with the current iterate instead.
+     logical :: iterate_explicit
+     !> Time derivative part of the right-hand side, from the old steps.
+     type(field_t) :: fx_bdf, fy_bdf, fz_bdf
      !> Write the solid fields every this many steps, 0 for never.
      integer :: solid_output_every
      integer :: solid_output_count = 0
@@ -169,7 +176,7 @@ module fluid_pnpn_fsi_flexible
      type(field_t) :: fx_ref, fy_ref, fz_ref
      type(field_t) :: ue_ref, ve_ref, we_ref
      !> Mesh coordinates at the old time level.
-     type(field_t) :: mesh_x_lag(1), mesh_y_lag(1), mesh_z_lag(1)
+     type(field_t) :: mesh_x_lag(2), mesh_y_lag(2), mesh_z_lag(2)
    contains
      procedure, pass(this) :: init => fluid_flex_init
      procedure, pass(this) :: step => fluid_flex_step
@@ -180,6 +187,9 @@ module fluid_pnpn_fsi_flexible
      procedure, pass(this) :: mvj_end_step => flex_mvj_end_step
      procedure, pass(this), private :: solve_mesh_velocity => &
           flex_solve_mesh_velocity
+     procedure, pass(this), private :: assemble_rhs_iterate => &
+          flex_assemble_rhs_iterate
+     procedure, pass(this), private :: advance_mesh => flex_advance_mesh
      procedure, pass(this), private :: transfer_stress => flex_transfer_stress
      procedure, pass(this), private :: transfer_velocity => &
           flex_transfer_velocity
@@ -263,6 +273,9 @@ contains
     call json_get_or_default(params, &
          'fsi.subiteration.projection_in_all_subiterations', &
          this%proj_all, .false.)
+    call json_get_or_default(params, &
+         'fsi.subiteration.iterate_explicit_terms', &
+         this%iterate_explicit, .false.)
     call json_get_or_default(params, 'fsi.solid_output_every', &
          this%solid_output_every, 0)
 
@@ -300,7 +313,8 @@ contains
     ! Mesh extension on the undeformed fluid mesh
     call this%extension%init(this%ale, this%gs_Xh, params)
 
-    ! Newmark solid with a Crank-Nicolson mesh
+    ! Crank-Nicolson mesh for the Newmark solid; the other solid schemes
+    ! use the BDF2 mesh update of advance_mesh
     call this%ale%select_scheme('cn', params)
 
     n = this%dm_Xh%size()
@@ -359,18 +373,23 @@ contains
     call this%v_ref%init(this%dm_Xh, 'v_ref')
     call this%w_ref%init(this%dm_Xh, 'w_ref')
     call this%p_ref%init(this%dm_Xh, 'p_ref')
+    call this%fx_bdf%init(this%dm_Xh, 'fx_bdf')
+    call this%fy_bdf%init(this%dm_Xh, 'fy_bdf')
+    call this%fz_bdf%init(this%dm_Xh, 'fz_bdf')
     call this%fx_ref%init(this%dm_Xh, 'fx_ref')
     call this%fy_ref%init(this%dm_Xh, 'fy_ref')
     call this%fz_ref%init(this%dm_Xh, 'fz_ref')
     call this%ue_ref%init(this%dm_Xh, 'ue_ref')
     call this%ve_ref%init(this%dm_Xh, 've_ref')
     call this%we_ref%init(this%dm_Xh, 'we_ref')
-    call this%mesh_x_lag(1)%init(this%dm_Xh, 'fsi_mesh_x_lag1')
-    call this%mesh_y_lag(1)%init(this%dm_Xh, 'fsi_mesh_y_lag1')
-    call this%mesh_z_lag(1)%init(this%dm_Xh, 'fsi_mesh_z_lag1')
-    call copy(this%mesh_x_lag(1)%x, this%c_Xh%dof%x%x, n)
-    call copy(this%mesh_y_lag(1)%x, this%c_Xh%dof%y%x, n)
-    call copy(this%mesh_z_lag(1)%x, this%c_Xh%dof%z%x, n)
+    do i = 1, 2
+       call this%mesh_x_lag(i)%init(this%dm_Xh, 'fsi_mesh_x_lag')
+       call this%mesh_y_lag(i)%init(this%dm_Xh, 'fsi_mesh_y_lag')
+       call this%mesh_z_lag(i)%init(this%dm_Xh, 'fsi_mesh_z_lag')
+       call copy(this%mesh_x_lag(i)%x, this%c_Xh%dof%x%x, n)
+       call copy(this%mesh_y_lag(i)%x, this%c_Xh%dof%y%x, n)
+       call copy(this%mesh_z_lag(i)%x, this%c_Xh%dof%z%x, n)
+    end do
 
     write(log_buf, '(A,I0,A,ES10.3,A,F6.3)') 'Sub-iterations: max ', &
          this%max_subiter, '  tolerance ', this%tol_rel, '  relaxation ', &
@@ -570,6 +589,67 @@ contains
     call this%extension%solve(this%ale%wm_z, this%vg_z, this%ale, 3)
   end subroutine flex_solve_mesh_velocity
 
+  !> Right-hand side of the fluid with the current iterate.
+  !! @details The terms that `assemble_rhs` extrapolates in time (advection,
+  !! mesh velocity term, extrapolated source terms, Neumann conditions) are
+  !! evaluated with the current velocity iterate, the trial mesh velocity
+  !! and the metrics of the trial mesh. The velocity in the pressure
+  !! residual is the iterate as well. The time derivative part is the one
+  !! of `assemble_rhs`. At convergence of the sub-iterations no term of the
+  !! step is extrapolated (Xu and Peet, J. Comput. Phys. X 10, 2021).
+  subroutine flex_assemble_rhs_iterate(this, time)
+    class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
+    type(time_state_t), intent(in) :: time
+    integer :: n
+    real(kind=rp) :: rho
+
+    n = this%dm_Xh%size()
+    rho = this%rho%x(1, 1, 1, 1)
+
+    call this%source_term%compute(time, extrapolate = .true.)
+    call this%bcs_vel%apply_vector(this%f_x%x, this%f_y%x, this%f_z%x, n, &
+         time, strong = .false.)
+    call this%adv%compute_ale(this%u, this%v, this%w, this%ale%wm_x, &
+         this%ale%wm_y, this%ale%wm_z, this%f_x, this%f_y, this%f_z, &
+         this%Xh, this%c_Xh, n)
+    call this%adv%compute(this%u, this%v, this%w, this%f_x, this%f_y, &
+         this%f_z, this%Xh, this%c_Xh, n)
+
+    this%f_x%x = rho * this%f_x%x + this%fx_bdf%x
+    this%f_y%x = rho * this%f_y%x + this%fy_bdf%x
+    this%f_z%x = rho * this%f_z%x + this%fz_bdf%x
+
+    call this%source_term%compute(time, extrapolate = .false., &
+         scale = this%rho)
+
+    call field_copy(this%u_e, this%u)
+    call field_copy(this%v_e, this%v)
+    call field_copy(this%w_e, this%w)
+  end subroutine flex_assemble_rhs_iterate
+
+  !> Mesh at the new time level from the mesh velocity.
+  !! @details The time scheme is the one of the solid, so the interface
+  !! nodes of the fluid mesh stay on the solid: Crank-Nicolson for the
+  !! Newmark velocity, BDF2 with the coefficients of the solid when the
+  !! solid hands over the BDF2 derivative of its displacement.
+  subroutine flex_advance_mesh(this, time)
+    class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
+    type(time_state_t), intent(in) :: time
+    real(kind=rp) :: beta(0:3)
+
+    beta = 0.0_rp
+    if (this%solid%bdf_kinematics) then
+       beta(0:2) = this%solid%bdf_coeffs(real(time%dt, kind=rp))
+       call update_ale_mesh_bdf_cpu(this%c_Xh, this%ale%wm_x, &
+            this%ale%wm_y, this%ale%wm_z, this%mesh_x_lag, this%mesh_y_lag, &
+            this%mesh_z_lag, real(time%dt, kind=rp) / beta(0), beta, 2)
+    else
+       call this%ale%advance_mesh_implicit(this%c_Xh, time, beta, &
+            this%ext_bdf%nadv, this%mesh_x_lag(1:1), this%mesh_y_lag(1:1), &
+            this%mesh_z_lag(1:1))
+    end if
+  end subroutine flex_advance_mesh
+
   !> Fluid Cauchy stress, sigma = -p I + 2 mu S, sent to the solid.
   subroutine flex_transfer_stress(this)
     class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
@@ -604,9 +684,9 @@ contains
   subroutine flex_transfer_velocity(this)
     class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
 
-    call this%solid_to_fluid%evaluate(this%vs(:, 1), this%solid%vx%x, .true.)
-    call this%solid_to_fluid%evaluate(this%vs(:, 2), this%solid%vy%x, .true.)
-    call this%solid_to_fluid%evaluate(this%vs(:, 3), this%solid%vz%x, .true.)
+    call this%solid_to_fluid%evaluate(this%vs(:, 1), this%solid%vfx%x, .true.)
+    call this%solid_to_fluid%evaluate(this%vs(:, 2), this%solid%vfy%x, .true.)
+    call this%solid_to_fluid%evaluate(this%vs(:, 3), this%solid%vfz%x, .true.)
   end subroutine flex_transfer_velocity
 
   !> Advance the fluid and the solid one time step.
@@ -614,24 +694,34 @@ contains
     class(fluid_pnpn_fsi_flex_t), target, intent(inout) :: this
     type(time_state_t), intent(in) :: time
     type(time_step_controller_t), intent(in) :: dt_controller
-    real(kind=rp) :: beta(0:3), rnorm, vnorm, res_target, d(3)
+    real(kind=rp) :: rnorm, vnorm, res_target, d(3)
     real(kind=rp) :: tau(3), lag
     integer :: j, m, nstall
     logical :: stagnated, resolved
     real(kind=dp) :: t0, t1, t_mesh, t_fluid, t_solid
-    integer :: nadv, i, k, kit, n, n_f, nsub, ncol
+    integer :: i, k, kit, n, n_f, nsub, ncol
     logical :: converged
     character(len=LOG_SIZE) :: log_buf
     character(len=12) :: step_str
 
     n = this%dm_Xh%size()
     n_f = this%ale%bc_moving%msk(0)
-    nadv = this%ext_bdf%nadv
-    ! Not used by the Crank-Nicolson mesh update, required by its interface
-    beta = 0.0_rp
-
     ! wm^n for the Crank-Nicolson reposition
     call this%ale%snapshot_mesh_velocity()
+
+    ! Time derivative part of the right-hand side alone, as assemble_rhs
+    ! adds it
+    if (this%iterate_explicit) then
+       call field_rzero(this%fx_bdf)
+       call field_rzero(this%fy_bdf)
+       call field_rzero(this%fz_bdf)
+       call this%makebdf%compute_fluid(this%ulag, this%vlag, this%wlag, &
+            this%fx_bdf%x, this%fy_bdf%x, this%fz_bdf%x, &
+            this%u, this%v, this%w, this%c_Xh%B, this%c_Xh%Blag, &
+            this%c_Xh%Blaglag, this%rho%x(1, 1, 1, 1), &
+            real(time%dt, kind=rp), this%ext_bdf%diffusion_coeffs%x, &
+            this%ext_bdf%ndiff, n)
+    end if
 
     ! Explicit right-hand side, assembled once on x^n
     call this%assemble_rhs(time)
@@ -716,13 +806,15 @@ contains
        ! Mesh: velocity from the interface iterate, then x^{n+1}
        t1 = MPI_Wtime()
        call this%solve_mesh_velocity()
-       call this%ale%advance_mesh_implicit(this%c_Xh, time, beta, nadv, &
-            this%mesh_x_lag, this%mesh_y_lag, this%mesh_z_lag)
+       call this%advance_mesh(time)
        call this%recompute_metrics()
        t_mesh = t_mesh + MPI_Wtime() - t1
 
        ! Fluid on the trial mesh
        t1 = MPI_Wtime()
+       if (this%iterate_explicit .and. kit .gt. 1) then
+          call this%assemble_rhs_iterate(time)
+       end if
        call profiler_start_region('Fluid', 1)
        if (kit .eq. 1 .or. this%proj_all) then
           call this%solve(time, dt_controller, this%proj_prs, this%proj_vel)
@@ -888,9 +980,11 @@ contains
     call copy(this%c_Xh%dof%z%x, this%mesh_z_lag(1)%x, n)
     call this%c_Xh%recompute_metrics()
     call this%c_Xh%update_B_history()
-    call this%ale%advance_mesh_implicit(this%c_Xh, time, beta, nadv, &
-         this%mesh_x_lag, this%mesh_y_lag, this%mesh_z_lag)
+    call this%advance_mesh(time)
     call this%recompute_metrics()
+    call copy(this%mesh_x_lag(2)%x, this%mesh_x_lag(1)%x, n)
+    call copy(this%mesh_y_lag(2)%x, this%mesh_y_lag(1)%x, n)
+    call copy(this%mesh_z_lag(2)%x, this%mesh_z_lag(1)%x, n)
     call copy(this%mesh_x_lag(1)%x, this%c_Xh%dof%x%x, n)
     call copy(this%mesh_y_lag(1)%x, this%c_Xh%dof%y%x, n)
     call copy(this%mesh_z_lag(1)%x, this%c_Xh%dof%z%x, n)
@@ -945,6 +1039,7 @@ contains
   !> Destructor.
   subroutine fluid_flex_free(this)
     class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
+    integer :: i
 
     call this%solid_to_fluid%free()
     call this%fluid_to_solid%free()
@@ -977,15 +1072,20 @@ contains
     call this%v_ref%free()
     call this%w_ref%free()
     call this%p_ref%free()
+    call this%fx_bdf%free()
+    call this%fy_bdf%free()
+    call this%fz_bdf%free()
     call this%fx_ref%free()
     call this%fy_ref%free()
     call this%fz_ref%free()
     call this%ue_ref%free()
     call this%ve_ref%free()
     call this%we_ref%free()
-    call this%mesh_x_lag(1)%free()
-    call this%mesh_y_lag(1)%free()
-    call this%mesh_z_lag(1)%free()
+    do i = 1, 2
+       call this%mesh_x_lag(i)%free()
+       call this%mesh_y_lag(i)%free()
+       call this%mesh_z_lag(i)%free()
+    end do
 
     call this%fluid_pnpn_t%free()
   end subroutine fluid_flex_free
