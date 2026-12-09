@@ -57,7 +57,7 @@ module phmg
   use json_utils, only : json_get_or_default, json_get
   use math, only : copy, col2, add2, add2s2, add2s1
   use device, only : device_get_ptr, device_stream_wait_event, glb_cmd_queue, &
-       glb_cmd_event
+       glb_cmd_event, device_memcpy, HOST_TO_DEVICE
   use device_math, only : device_rzero, device_copy, device_add2, &
        device_add2s2, device_invcol2, device_glsc2, device_col2, device_add2s1
   use neko_config, only : NEKO_BCKND_DEVICE
@@ -262,6 +262,14 @@ contains
             this%phmg_hrchy%lvl(i)%dm_Xh%size())
        call copy(this%phmg_hrchy%lvl(i)%coef%h2, coef%h2, &
             this%phmg_hrchy%lvl(i)%dm_Xh%size())
+       if (NEKO_BCKND_DEVICE .eq. 1) then
+          call device_memcpy(this%phmg_hrchy%lvl(i)%coef%h1, &
+               this%phmg_hrchy%lvl(i)%coef%h1_d, &
+               this%phmg_hrchy%lvl(i)%dm_Xh%size(), HOST_TO_DEVICE, .false.)
+          call device_memcpy(this%phmg_hrchy%lvl(i)%coef%h2, &
+               this%phmg_hrchy%lvl(i)%coef%h2_d, &
+               this%phmg_hrchy%lvl(i)%dm_Xh%size(), HOST_TO_DEVICE, .true.)
+       end if
 
        call this%phmg_hrchy%lvl(i)%bc%init_base(this%phmg_hrchy%lvl(i)%coef)
        if (bclst%size() .gt. 0 ) then
