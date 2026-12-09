@@ -55,14 +55,14 @@ module fluid_pnpn_fsi_flexible
   use time_step_controller, only : time_step_controller_t
   use json_module, only : json_file
   use json_utils, only : json_get, json_get_or_default
-  use utils, only : neko_error
+  use utils, only : neko_error, nonlinear_index
   use profiler, only : profiler_start_region, profiler_end_region
   use logger, only : neko_log, LOG_SIZE
   use mesh, only : mesh_t
   use user_intf, only : user_t
   use checkpoint, only : chkp_t
   use checkpoint_payload, only : checkpoint_payload_t
-  use math, only : copy, glsc3
+  use math, only : copy, glsc3, glsum
   use comm, only : pe_rank, NEKO_COMM
   use file, only : file_t
   use vector, only : vector_t
@@ -112,6 +112,10 @@ module fluid_pnpn_fsi_flexible
      real(kind=rp) :: iqn_filter
      !> Multiplicity weights of the fluid interface nodes.
      real(kind=rp), allocatable :: wgt(:)
+     !> Surface weights of the fluid interface nodes on the reference mesh
+     !! (their sum over all ranks is the wetted area `if_area`).
+     real(kind=rp), allocatable :: wgt_area(:)
+     real(kind=rp) :: if_area
      !> Fluid stress at the solid interface facet nodes.
      real(kind=rp), allocatable :: sig(:, :), sig_k(:)
      !> Fluid stress fields.
@@ -120,8 +124,13 @@ module fluid_pnpn_fsi_flexible
      !> Sub-iteration settings.
      integer :: max_subiter
      integer :: min_subiter
-     real(kind=rp) :: tol_rel
-     real(kind=rp) :: tol_abs
+     !> The interface residual is the surface-weighted RMS, over the wetted
+     !! surface, of the solid velocity minus the velocity given to the
+     !! fluid. A step is converged when it is at most `tol` ("absolute"),
+     !! or at most `tol` times the same RMS of the velocity given to the
+     !! fluid ("relative").
+     character(len=:), allocatable :: residual_type
+     real(kind=rp) :: tol
      !> Stop the run with an error if a step does not converge. If false,
      !! a warning is written and the run continues.
      logical :: stop_unconverged
@@ -206,6 +215,7 @@ module fluid_pnpn_fsi_flexible
           flex_transfer_velocity
      procedure, pass(this), private :: log_settings => flex_log_settings
      procedure, pass(this), private :: interface_dot => flex_interface_dot
+     procedure, pass(this), private :: interface_rms => flex_interface_rms
      procedure, pass(this), private :: iqn_update => flex_iqn_update
      procedure, pass(this), private :: iqn_end_step => flex_iqn_end_step
      procedure, pass(this), private :: chkp_register => flex_chkp_register
@@ -229,8 +239,11 @@ contains
     write(log_buf, '(A,I0,A,I0)') 'Iterations      : min: ', &
          this%min_subiter, '   max: ', this%max_subiter
     call neko_log%message(log_buf)
-    write(log_buf, '(A,ES10.3,A,ES10.3)') 'Tolerance       : rel: ', &
-         this%tol_rel, '   abs: ', this%tol_abs
+    write(log_buf, '(A,A)') 'Interface res.  : ', this%residual_type
+    call neko_log%message(log_buf)
+    write(log_buf, '(A,ES10.3)') 'Tolerance       : ', this%tol
+    call neko_log%message(log_buf)
+    write(log_buf, '(A,ES14.7)') 'Interface area  : ', this%if_area
     call neko_log%message(log_buf)
     write(log_buf, '(A,ES10.3)') 'Relaxation      : ', this%relax
     call neko_log%message(log_buf)
@@ -301,8 +314,8 @@ contains
     type(chkp_t), target, intent(inout) :: chkp
     logical, intent(in) :: output_boundary
     type(json_file) :: solid_params
-    real(kind=rp), allocatable :: x(:), y(:), z(:)
-    integer :: i, k, n, n_f
+    real(kind=rp), allocatable :: x(:), y(:), z(:), area(:)
+    integer :: i, k, n, n_f, idx(4)
     character(len=LOG_SIZE) :: log_buf
     character(len=:), allocatable :: fname, method
 
@@ -324,9 +337,19 @@ contains
     call json_get(params, 'fsi.subiteration.max_iterations', this%max_subiter)
     call json_get_or_default(params, 'fsi.subiteration.min_iterations', &
          this%min_subiter, 2)
-    call json_get(params, 'fsi.subiteration.tolerance', this%tol_rel)
-    call json_get_or_default(params, 'fsi.subiteration.absolute_tolerance', &
-         this%tol_abs, 1.0e-12_rp)
+    call json_get(params, 'fsi.subiteration.interface_residual', &
+         this%residual_type)
+    if (this%residual_type .ne. 'absolute' .and. &
+         this%residual_type .ne. 'relative') then
+       call neko_error('fsi.subiteration.interface_residual must be ' // &
+            'absolute or relative, got ' // this%residual_type)
+    end if
+    call json_get(params, 'fsi.subiteration.tolerance', this%tol)
+    if (params%valid_path('fsi.subiteration.absolute_tolerance')) then
+       call neko_error('fsi.subiteration.absolute_tolerance no longer ' // &
+            'exists: set fsi.subiteration.interface_residual and ' // &
+            'fsi.subiteration.tolerance')
+    end if
     call json_get(params, 'fsi.subiteration.relaxation', this%relax)
     call json_get_or_default(params, 'fsi.subiteration.stop_unconverged', &
          this%stop_unconverged, .false.)
@@ -421,6 +444,26 @@ contains
     call this%solid_to_fluid%init(this%solid%dm)
     call this%solid_to_fluid%find_points(x, y, z, n_f)
     deallocate(x, y, z)
+
+    ! Surface weights for the interface residual: each node of an interface
+    ! facet carries its share of the facet area (reference mesh). A node
+    ! shared by several elements has its area spread over its copies.
+    allocate(area(n))
+    area = 0.0_rp
+    associate (bc => this%ale%bc_moving)
+      do i = 1, bc%facet_node_msk(0)
+         k = bc%facet_node_msk(i)
+         idx = nonlinear_index(k, this%Xh%lx, this%Xh%ly, this%Xh%lz)
+         area(k) = area(k) + this%c_Xh%get_area(idx(1), idx(2), idx(3), &
+              idx(4), bc%facet(i))
+      end do
+    end associate
+    allocate(this%wgt_area(n_f))
+    do i = 1, n_f
+       this%wgt_area(i) = area(this%ale%bc_moving%msk(i))
+    end do
+    deallocate(area)
+    this%if_area = glsum(this%wgt_area, n_f)
 
     ! Fluid stress at the solid interface facet nodes
     call this%fluid_to_solid%init(this%dm_Xh)
@@ -658,6 +701,20 @@ contains
          glsc3(a(:, 2), b(:, 2), this%wgt, n_f) + &
          glsc3(a(:, 3), b(:, 3), this%wgt, n_f)
   end function flex_interface_dot
+
+  !> Surface-weighted RMS of the magnitude of an interface vector over the
+  !! wetted surface: sqrt(int |a|^2 dS / int dS).
+  function flex_interface_rms(this, a) result(res)
+    class(fluid_pnpn_fsi_flex_t), intent(in) :: this
+    real(kind=rp), intent(in) :: a(:, :)
+    real(kind=rp) :: res
+    integer :: n_f
+
+    n_f = size(this%wgt_area)
+    res = sqrt((glsc3(a(:, 1), a(:, 1), this%wgt_area, n_f) + &
+         glsc3(a(:, 2), a(:, 2), this%wgt_area, n_f) + &
+         glsc3(a(:, 3), a(:, 3), this%wgt_area, n_f)) / this%if_area)
+  end function flex_interface_rms
 
   !> IQN-ILS update of the interface velocity iterate.
   !! @details With V and W the differences of the residual and of the solid
@@ -932,7 +989,7 @@ contains
     class(fluid_pnpn_fsi_flex_t), target, intent(inout) :: this
     type(time_state_t), intent(in) :: time
     type(time_step_controller_t), intent(in) :: dt_controller
-    real(kind=rp) :: rnorm, vnorm, res_target, d(3)
+    real(kind=rp) :: rnorm, res_target, d(3)
     real(kind=rp) :: tau(3), lag
     integer :: j, m, nstall
     logical :: stagnated, resolved
@@ -1013,7 +1070,6 @@ contains
     res_target = 0.0_rp
     ncol = sum(this%iqn_step_cols(1:this%iqn_nsteps))
     rnorm = 0.0_rp
-    vnorm = 0.0_rp
     t0 = MPI_Wtime()
     t_mesh = 0.0_dp
     t_fluid = 0.0_dp
@@ -1101,8 +1157,7 @@ contains
           this%r(i, 2) = this%vs(i, 2) - this%vg_y%x(k, 1, 1, 1)
           this%r(i, 3) = this%vs(i, 3) - this%vg_z%x(k, 1, 1, 1)
        end do
-       rnorm = sqrt(this%interface_dot(this%r, this%r))
-       vnorm = sqrt(this%interface_dot(this%vs, this%vs))
+       rnorm = this%interface_rms(this%r)
 
        ! New column from the change since the previous pass
        if (kit .gt. 1) then
@@ -1122,7 +1177,12 @@ contains
 
        ! The residual is compared with the target. The columns are the ones of
        ! the update that gave the iterate of this pass.
-       res_target = this%tol_abs + this%tol_rel * vnorm
+       if (this%residual_type .eq. 'absolute') then
+          res_target = this%tol
+       else
+          ! relative to the velocity given to the fluid in this pass
+          res_target = this%tol * this%interface_rms(this%vs - this%r)
+       end if
        write(log_buf, '(A12,A3,A11,3x,A7,3x,A15,3x,A15)') &
             'Solid       ', ' | ', 'Newton its:', 'CG its:', &
             'Start residual:', 'Final residual:'
@@ -1302,6 +1362,7 @@ contains
     if (allocated(this%iqn_q)) deallocate(this%iqn_q)
     if (allocated(this%iqn_step_cols)) deallocate(this%iqn_step_cols)
     if (allocated(this%wgt)) deallocate(this%wgt)
+    if (allocated(this%wgt_area)) deallocate(this%wgt_area)
     if (allocated(this%sig)) deallocate(this%sig)
     if (allocated(this%sig_k)) deallocate(this%sig_k)
     call this%vg_x%free()
