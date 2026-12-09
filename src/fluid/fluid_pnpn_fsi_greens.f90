@@ -315,9 +315,10 @@ contains
     end do
 
     call rzero(ab_coeffs, 4)
-    dt_history(1) = time%dt
-    dt_history(2) = time%dtlag(1)
-    dt_history(3) = time%dtlag(2)
+    ! dtlag(1) => dt of this step, dtlag(2:3) => previous steps
+    dt_history(1) = real(time%dtlag(1), kind=rp)
+    dt_history(2) = real(time%dtlag(2), kind=rp)
+    dt_history(3) = real(time%dtlag(3), kind=rp)
     call ab_scheme_obj%compute_coeffs(ab_coeffs, dt_history, nadv)
 
     ! Calculate the new displacements at the current time-step
