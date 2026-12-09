@@ -1,0 +1,196 @@
+{
+ "version": 1.0,
+ "case": {
+  "mesh_file": "th_fluid.nmsh",
+  "output_at_end": false,
+  "output_boundary": false,
+  "output_checkpoints": false,
+  "time": {
+   "end_time": 5.0,
+   "variable_timestep": true,
+   "max_timestep": 0.03,
+   "target_cfl": 0.5
+  },
+  "numerics": {
+   "time_order": 2,
+   "polynomial_order": 5,
+   "dealias": true
+  },
+  "fluid": {
+   "scheme": "pnpn_fsi_flexible",
+   "rho": 1.0,
+   "mu": 0.001,
+   "fsi": {
+    "subiteration": {
+     "reuse_steps": 3,
+     "filter_tolerance": 0.01,
+     "stop_unconverged": false,
+     "max_iterations": 40,
+     "interface_residual": "absolute",
+     "tolerance": 1e-04,
+     "relaxation": 0.001,
+     "resolved_reduction": 10.0,
+     "stagnation_iterations": 3,
+     "iterate_explicit_terms": true,
+     "projection_in_all_subiterations": true
+    }
+   },
+   "initial_condition": {
+    "type": "field",
+    "file_name": "IC0.f00000",
+    "mesh_file_name": "ICM0.f00000"
+   },
+   "velocity_solver": {
+    "type": "cg",
+    "preconditioner": {
+     "type": "jacobi"
+    },
+    "absolute_tolerance": 1e-08,
+    "max_iterations": 800
+   },
+   "pressure_solver": {
+    "type": "gmres",
+    "preconditioner": {
+     "type": "phmg",
+     "update": {
+      "enabled": true,
+      "eigs": {
+       "enabled": true,
+       "frequency": 50,
+       "warm_start": true,
+       "warm_start_iterations": 50
+      }
+     }
+    },
+    "projection_space_size": 8,
+    "projection_reorthogonalize_basis": true,
+    "absolute_tolerance": 1e-07,
+    "max_iterations": 1000
+   },
+   "ale": {
+    "enabled": true,
+    "extension": {
+     "type": "laplace"
+    },
+    "solver": {
+     "projection_space_size": 10,
+     "type": "cg",
+     "preconditioner": {
+      "type": "jacobi"
+     },
+     "absolute_tolerance": 1e-06,
+     "max_iterations": 10000
+    },
+    "bodies": [
+     {
+      "name": "flag",
+      "zone_indices": [
+       5
+      ],
+      "stiff_geom": {
+       "type": "cheap_dist",
+       "decay_profile": "tanh",
+       "gain": 50.0,
+       "stiff_dist": 0.2
+      }
+     }
+    ]
+   },
+   "boundary_conditions": [
+    {
+     "type": "expression_velocity",
+     "value": [
+      "1.5*2.0*4*y*(0.41-y)/0.41^2",
+      "0",
+      "0"
+     ],
+     "zone_indices": [1]
+    },
+    {
+     "type": "outflow",
+     "zone_indices": [2]
+    },
+    {
+     "type": "no_slip",
+     "zone_indices": [3]
+    },
+    {
+     "type": "no_slip",
+     "zone_indices": [4]
+    },
+    {
+     "type": "no_slip",
+     "zone_indices": [
+      5
+     ],
+     "moving": true
+    }
+   ],
+   "output_control": "tsteps",
+   "output_value": 100
+  },
+  "solid": {
+   "mesh_file": "th_solid.nmsh",
+   "material": {
+    "type": "stvk",
+    "density": 1.0,
+    "young_modulus": 5600.0,
+    "poisson_ratio": 0.4
+   },
+   "solver": {
+    "projection_space_size": 10,
+    "max_iterations": 50000,
+    "relative_tolerance": 1e-08,
+    "preconditioner": {
+     "type": "phmg",
+     "pcoarsening_schedule": [
+      2
+     ]
+    }
+   },
+   "boundary_conditions": [
+    {
+     "type": "fixed",
+     "components": [1, 1, 1], 
+     "zone_indices": [1]
+    },
+    {
+     "type": "fixed",
+     "components": [0, 0, 1],
+     "zone_indices": [5, 6]
+    },
+    {
+     "type": "fsi_interface",
+     "zone_indices": [2, 3, 4]
+    }
+   ],
+   "monitor_point": [0.6, 0.2, 0.0],
+   "time_scheme": "bdf2",
+   "output_every": 100
+  },
+
+   "simulation_components":
+    [
+        {
+            "type": "force_torque",
+            "name": "cylinder",
+            "compute_control": "tsteps",
+            "compute_value": 1,
+            "zone_id": 4,
+            "zone_name": "cylinder_force",
+            "center": [ 0.25, -0.25, 0.0 ],
+            "center_type": "fixed"
+        },
+        {
+            "type": "force_torque",
+            "name": "flag",
+            "compute_control": "tsteps",
+            "compute_value": 1,
+            "zone_id": 5,
+            "zone_name": "flag_force",
+            "center": [0.0, 0.0, 0.0],
+            "center_type": "fixed"
+        }
+    ]
+ }
+}
