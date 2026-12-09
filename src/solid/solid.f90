@@ -35,7 +35,7 @@
 !! @details Displacement-based, total Lagrangian spectral element solver on
 !! its own mesh. In time Newmark (constant average acceleration), BDF2 or
 !! generalized-alpha (Chung and Hulbert, 1993), and a Newton loop around a
-!! coupled CG solve in space. CPU only.
+!! coupled CG solve in space. Runs on the CPU and on CUDA and HIP devices.
 module solid
   use num_types, only : rp, dp, i8
   use json_module, only : json_file
@@ -54,16 +54,25 @@ module solid
   use bc_list, only : bc_list_t
   use vector_bc_projector, only : segregated_vector_bc_projector_t
   use precon, only : pc_t, precon_factory
-  use math, only : glsc3, copy, rzero, add2, cfill
+  use math, only : glsc3, rzero, cfill
+  use field_math, only : field_rzero, field_copy, field_cmult, field_cmult2, &
+       field_add2, field_add3, field_sub2, field_sub3, field_add2s1, &
+       field_add2s2, field_add3s2, field_addcol3
   use utils, only : neko_error, nonlinear_index
   use logger, only : neko_log, LOG_SIZE
-  use neko_config, only : NEKO_BCKND_DEVICE
+  use neko_config, only : NEKO_BCKND_DEVICE, NEKO_BCKND_CUDA, NEKO_BCKND_HIP
+  use device, only : device_map, device_unmap, device_memcpy, &
+       HOST_TO_DEVICE, DEVICE_TO_HOST
+  use device_math, only : device_rzero, device_cmult, device_vdot3, &
+       device_glsc2
+  use, intrinsic :: iso_c_binding, only : c_ptr, c_null_ptr, c_associated
   use comm, only : NEKO_COMM, pe_rank, MPI_REAL_PRECISION
   use mpi_f08, only : MPI_Allreduce, MPI_IN_PLACE, MPI_MIN, MPI_MAX, &
        MPI_INTEGER, MPI_SUM
   use solid_material, only : solid_material_t, SOLID_MATERIAL_LINEAR, &
        SOLID_MATERIAL_STVK
   use solid_operators, only : solid_internal_force
+  use solid_operators_device, only : device_solid_internal_force
   use ax_solid, only : ax_solid_t
   implicit none
   private
@@ -120,24 +129,31 @@ module solid
      real(kind=rp) :: chkp_state(3) = 0.0_rp
      !> Generalized-alpha: internal force minus load of the trial state and
      !! of the committed state, element-local.
-     real(kind=rp), allocatable :: sx(:), sy(:), sz(:)
-     real(kind=rp), allocatable :: sx_n(:), sy_n(:), sz_n(:)
+     type(field_t) :: s(3), s_n(3)
      !> Newton increment.
-     type(field_t) :: ddx, ddy, ddz
-     !> Displacement gradient of the trial state at every node.
-     real(kind=rp), allocatable :: H(:, :, :, :, :, :)
+     type(field_t) :: dd(3)
+     !> Displacement gradient of the trial state at every node, H_flat is
+     !! the same storage as one vector, which is what a device maps.
+     real(kind=rp), pointer :: H(:, :, :, :, :, :) => null()
+     real(kind=rp), pointer :: H_flat(:) => null()
+     type(c_ptr) :: H_d = c_null_ptr
 
      !> Dead loads (body force and prescribed traction), element-local.
-     real(kind=rp), allocatable :: fdead_x(:), fdead_y(:), fdead_z(:)
+     type(field_t) :: fdead(3)
      !> Load of the fluid on the FSI interface, element-local.
-     real(kind=rp), allocatable :: fif_x(:), fif_y(:), fif_z(:)
+     type(field_t) :: fif(3)
+     !> Sum of the dead loads and the interface load.
+     type(field_t) :: fext(3)
      !> Robin term on the FSI interface, alpha * area * (v - v_fluid):
      !! alpha * area per node and alpha * area * v_fluid, element-local.
      logical :: robin = .false.
-     real(kind=rp), allocatable :: rob_diag(:, :, :, :)
-     real(kind=rp), allocatable :: rob_fx(:), rob_fy(:), rob_fz(:)
-     !> Residual work arrays.
-     real(kind=rp), allocatable :: rx(:), ry(:), rz(:)
+     type(field_t) :: rob_diag
+     type(field_t) :: rob_f(3)
+     !> Residual.
+     type(field_t) :: r(3)
+     !> Density times the mass matrix, and a work field.
+     type(field_t) :: rhoB
+     type(field_t) :: work
 
      !> Homogeneous Dirichlet conditions, one per component.
      type(zero_dirichlet_t) :: bc_fixed(3)
@@ -165,20 +181,19 @@ module solid
      integer :: ksp_max_iter
      real(kind=rp) :: ksp_rel_tol
      real(kind=rp) :: ksp_abs_tol
-     !> Work arrays of the conjugate gradient solver, one column per
-     !! displacement component.
-     real(kind=rp), allocatable :: cg_r(:, :), cg_z(:, :), cg_p(:, :)
-     real(kind=rp), allocatable :: cg_w(:, :)
+     !> Work fields of the conjugate gradient solver, one per displacement
+     !! component.
+     type(field_t) :: cg_r(3), cg_z(3), cg_p(3), cg_w(3)
      integer :: newton_max_iter
      real(kind=rp) :: newton_abs_tol
      real(kind=rp) :: newton_rel_tol
      !> Projection space of the linear solves: previous Newton increments
-     !! X, orthonormal in the tangent inner product, and B = K_T X. Second
-     !! index is the displacement component, third the basis vector.
+     !! X, orthonormal in the tangent inner product, and B = K_T X. First
+     !! index is the displacement component, second the basis vector.
      integer :: proj_size
      integer :: proj_m = 0
-     real(kind=rp), allocatable :: proj_x(:, :, :), proj_b(:, :, :)
-     real(kind=rp), allocatable :: proj_xbar(:, :)
+     type(field_t), allocatable :: proj_x(:, :), proj_b(:, :)
+     type(field_t) :: proj_xbar(3)
      !> Newton and CG iterations of the last solve.
      integer :: last_newton_iter = 0
      integer :: last_ksp_iter = 0
@@ -217,6 +232,8 @@ module solid
      procedure, pass(this) :: output => solid_output
      procedure, pass(this), private :: newton => solid_newton
      procedure, pass(this), private :: residual => solid_residual
+     procedure, pass(this), private :: internal_force => solid_internal_force_bcknd
+     procedure, pass(this), private :: bdf_derivative => solid_bdf_derivative
      procedure, pass(this), private :: pc_build => solid_pc_build
      procedure, pass(this), private :: pcg => solid_pcg
      procedure, pass(this), private :: norm => solid_norm
@@ -244,10 +261,11 @@ contains
     character(len=LOG_SIZE) :: log_buf
     real(kind=rp) :: E, nu
     real(kind=rp), allocatable :: vec(:)
-    integer :: n
+    integer :: n, c, j
 
-    if (NEKO_BCKND_DEVICE .eq. 1) then
-       call neko_error("solid: only the CPU backend is supported")
+    if (NEKO_BCKND_DEVICE .eq. 1 .and. NEKO_BCKND_CUDA .eq. 0 .and. &
+         NEKO_BCKND_HIP .eq. 0) then
+       call neko_error("solid: the device backend must be CUDA or HIP")
     end if
 
     call neko_log%section("Solid")
@@ -311,34 +329,47 @@ contains
     call this%vz_nm%init(this%dm, 'solid_vz_nm')
     call this%acy_n%init(this%dm, 'solid_acy_n')
     call this%acz_n%init(this%dm, 'solid_acz_n')
-    call this%ddx%init(this%dm, 'solid_ddx')
-    call this%ddy%init(this%dm, 'solid_ddy')
-    call this%ddz%init(this%dm, 'solid_ddz')
+    ! Fields are zero after init, on the host and on the device
+    do c = 1, 3
+       call this%dd(c)%init(this%dm, 'solid_dd')
+       call this%fdead(c)%init(this%dm, 'solid_fdead')
+       call this%fif(c)%init(this%dm, 'solid_fif')
+       call this%fext(c)%init(this%dm, 'solid_fext')
+       call this%rob_f(c)%init(this%dm, 'solid_rob_f')
+       call this%r(c)%init(this%dm, 'solid_r')
+       call this%cg_r(c)%init(this%dm, 'solid_cg_r')
+       call this%cg_z(c)%init(this%dm, 'solid_cg_z')
+       call this%cg_p(c)%init(this%dm, 'solid_cg_p')
+       call this%cg_w(c)%init(this%dm, 'solid_cg_w')
+       call this%proj_xbar(c)%init(this%dm, 'solid_proj_xbar')
+    end do
+    call this%rob_diag%init(this%dm, 'solid_rob_diag')
+    call this%rhoB%init(this%dm, 'solid_rhoB')
+    call this%work%init(this%dm, 'solid_work')
 
-    allocate(this%H(3, 3, lx, lx, lx, this%msh%nelv))
-    this%H = 0.0_rp
-    allocate(this%fdead_x(n), this%fdead_y(n), this%fdead_z(n))
-    allocate(this%fif_x(n), this%fif_y(n), this%fif_z(n))
-    allocate(this%rx(n), this%ry(n), this%rz(n))
-    allocate(this%rob_diag(lx, lx, lx, this%msh%nelv))
-    allocate(this%rob_fx(n), this%rob_fy(n), this%rob_fz(n))
-    this%rob_diag = 0.0_rp
-    this%fdead_x = 0.0_rp
-    this%fdead_y = 0.0_rp
-    this%fdead_z = 0.0_rp
-    this%fif_x = 0.0_rp
-    this%fif_y = 0.0_rp
-    this%fif_z = 0.0_rp
+    allocate(this%H_flat(9 * n))
+    this%H_flat = 0.0_rp
+    this%H(1:3, 1:3, 1:lx, 1:lx, 1:lx, 1:this%msh%nelv) => this%H_flat
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       call device_map(this%H_flat, this%H_d, 9 * n)
+       call device_rzero(this%H_d, 9 * n)
+    end if
+
+    this%rhoB%x = this%mat%rho * this%coef%B
+    call this%rhoB%copy_from(HOST_TO_DEVICE, .false.)
 
     ! Body force, a dead load per unit reference volume: rho * b * B
     if (params%valid_path('body_force')) then
        call json_get(params, 'body_force', vec, expected_size = 3)
-       this%fdead_x = this%mat%rho * vec(1) * reshape(this%coef%B, [n])
-       this%fdead_y = this%mat%rho * vec(2) * reshape(this%coef%B, [n])
-       this%fdead_z = this%mat%rho * vec(3) * reshape(this%coef%B, [n])
+       do c = 1, 3
+          this%fdead(c)%x = this%mat%rho * vec(c) * this%coef%B
+       end do
     end if
 
     call this%setup_bcs(params)
+    do c = 1, 3
+       call this%fdead(c)%copy_from(HOST_TO_DEVICE, c .eq. 3)
+    end do
 
     ! Solver
     call json_get_or_default(params, 'solver.max_iterations', &
@@ -352,16 +383,19 @@ contains
             'the hsmg preconditioner, which is built for the pressure ' // &
             'Poisson problem. Use phmg or jacobi')
     end if
-    allocate(this%cg_r(n, 3), this%cg_z(n, 3), this%cg_p(n, 3))
-    allocate(this%cg_w(n, 3))
     call json_get(params, 'solver.projection_space_size', this%proj_size)
     if (this%proj_size .lt. 0) then
        call neko_error('solid: solver.projection_space_size must not ' // &
             'be negative')
     end if
-    allocate(this%proj_x(n, 3, this%proj_size))
-    allocate(this%proj_b(n, 3, this%proj_size))
-    allocate(this%proj_xbar(n, 3))
+    allocate(this%proj_x(3, this%proj_size))
+    allocate(this%proj_b(3, this%proj_size))
+    do j = 1, this%proj_size
+       do c = 1, 3
+          call this%proj_x(c, j)%init(this%dm, 'solid_proj_x')
+          call this%proj_b(c, j)%init(this%dm, 'solid_proj_b')
+       end do
+    end do
     call json_get_or_default(params, 'newton.max_iterations', &
          this%newton_max_iter, 30)
     call json_get_or_default(params, 'newton.absolute_tolerance', &
@@ -381,15 +415,10 @@ contains
        if (this%rho_inf .lt. 0.0_rp .or. this%rho_inf .gt. 1.0_rp) then
           call neko_error('solid: rho_infinity must be between 0 and 1')
        end if
-       n = this%dm%size()
-       allocate(this%sx(n), this%sy(n), this%sz(n))
-       allocate(this%sx_n(n), this%sy_n(n), this%sz_n(n))
-       this%sx = 0.0_rp
-       this%sy = 0.0_rp
-       this%sz = 0.0_rp
-       this%sx_n = 0.0_rp
-       this%sy_n = 0.0_rp
-       this%sz_n = 0.0_rp
+       do c = 1, 3
+          call this%s(c)%init(this%dm, 'solid_s')
+          call this%s_n(c)%init(this%dm, 'solid_s_n')
+       end do
     case default
        call neko_error('solid: unknown time_scheme ' // trim(str))
     end select
@@ -400,8 +429,15 @@ contains
     call cfill(this%coef%h1, this%mat%lambda + 2.0_rp * this%mat%mu, n)
     call rzero(this%coef%h2, n)
     this%coef%ifh2 = .true.
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       call device_memcpy(this%coef%h1, this%coef%h1_d, n, HOST_TO_DEVICE, &
+            .false.)
+       call device_memcpy(this%coef%h2, this%coef%h2_d, n, HOST_TO_DEVICE, &
+            .true.)
+    end if
 
     this%tangent%H => this%H
+    this%tangent%H_d = this%H_d
     this%tangent%mat => this%mat
 
     if (params%valid_path('monitor_point')) then
@@ -501,9 +537,10 @@ contains
              idx = nonlinear_index(k, lx, lx, lx)
              area = this%coef%get_area(idx(1), idx(2), idx(3), idx(4), &
                   bc_traction%facet(m))
-             this%fdead_x(k) = this%fdead_x(k) + value(1) * area
-             this%fdead_y(k) = this%fdead_y(k) + value(2) * area
-             this%fdead_z(k) = this%fdead_z(k) + value(3) * area
+             do c = 1, 3
+                this%fdead(c)%x(k, 1, 1, 1) = this%fdead(c)%x(k, 1, 1, 1) + &
+                     value(c) * area
+             end do
           end do
           call bc_traction%free()
        case ('fsi_interface')
@@ -575,7 +612,7 @@ contains
 
   !> Trial displacement of the monitored point.
   function solid_monitor_value(this) result(d)
-    class(solid_t), intent(in) :: this
+    class(solid_t), intent(inout) :: this
     real(kind=rp) :: d(3)
     integer :: ierr
 
@@ -584,6 +621,9 @@ contains
     end if
     d = 0.0_rp
     if (pe_rank .eq. this%monitor_rank) then
+       call this%dx%copy_from(DEVICE_TO_HOST, .false.)
+       call this%dy%copy_from(DEVICE_TO_HOST, .false.)
+       call this%dz%copy_from(DEVICE_TO_HOST, .true.)
        d(1) = this%dx%x(this%monitor_idx, 1, 1, 1)
        d(2) = this%dy%x(this%monitor_idx, 1, 1, 1)
        d(3) = this%dz%x(this%monitor_idx, 1, 1, 1)
@@ -593,29 +633,44 @@ contains
   end function solid_monitor_value
 
   !> Scaled L2 norm of an assembled vector field.
-  function solid_norm(this, x, y, z) result(nrm)
-    class(solid_t), intent(in) :: this
-    real(kind=rp), intent(in) :: x(:), y(:), z(:)
+  !! @param a The three components.
+  function solid_norm(this, a) result(nrm)
+    class(solid_t), intent(inout) :: this
+    type(field_t), intent(in) :: a(3)
     real(kind=rp) :: nrm
     integer :: n
 
     n = this%dm%size()
-    nrm = glsc3(x, x, this%coef%mult, n) + glsc3(y, y, this%coef%mult, n) &
-         + glsc3(z, z, this%coef%mult, n)
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       nrm = this%proj_dot(a, a)
+    else
+       nrm = glsc3(a(1)%x, a(1)%x, this%coef%mult, n) + &
+            glsc3(a(2)%x, a(2)%x, this%coef%mult, n) + &
+            glsc3(a(3)%x, a(3)%x, this%coef%mult, n)
+    end if
     nrm = sqrt(nrm / this%coef%volume)
   end function solid_norm
 
-  !> Inner product of two vector fields, each node counted once.
+  !> Inner product of two vector fields, each node counted once. On a
+  !! device the work field is overwritten.
   function solid_proj_dot(this, a, b) result(res)
-    class(solid_t), intent(in) :: this
-    real(kind=rp), intent(in) :: a(:, :), b(:, :)
+    class(solid_t), intent(inout) :: this
+    type(field_t), intent(in) :: a(3), b(3)
     real(kind=rp) :: res
     integer :: n
 
     n = this%dm%size()
-    res = glsc3(a(:, 1), b(:, 1), this%coef%mult, n) + &
-         glsc3(a(:, 2), b(:, 2), this%coef%mult, n) + &
-         glsc3(a(:, 3), b(:, 3), this%coef%mult, n)
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       ! One reduction: the pointwise product of the three components in
+       ! the work field, then its sum with the multiplicity
+       call device_vdot3(this%work%x_d, a(1)%x_d, a(2)%x_d, a(3)%x_d, &
+            b(1)%x_d, b(2)%x_d, b(3)%x_d, n)
+       res = device_glsc2(this%work%x_d, this%coef%mult_d, n)
+    else
+       res = glsc3(a(1)%x, b(1)%x, this%coef%mult, n) + &
+            glsc3(a(2)%x, b(2)%x, this%coef%mult, n) + &
+            glsc3(a(3)%x, b(3)%x, this%coef%mult, n)
+    end if
   end function solid_proj_dot
 
   !> Make basis vector i orthonormal to the vectors before it in the tangent
@@ -626,26 +681,40 @@ contains
     integer, intent(in) :: i
     real(kind=rp), parameter :: dep_tol = 1.0e-10_rp
     real(kind=rp) :: alpha, s, s0
-    integer :: j
+    integer :: j, c, n
 
-    s0 = this%proj_dot(this%proj_x(:, :, i), this%proj_b(:, :, i))
-    do j = 1, i - 1
-       alpha = this%proj_dot(this%proj_x(:, :, i), this%proj_b(:, :, j))
-       this%proj_x(:, :, i) = this%proj_x(:, :, i) - &
-            alpha * this%proj_x(:, :, j)
-       this%proj_b(:, :, i) = this%proj_b(:, :, i) - &
-            alpha * this%proj_b(:, :, j)
-    end do
-    s = this%proj_dot(this%proj_x(:, :, i), this%proj_b(:, :, i))
-    if (s .gt. dep_tol * s0) then
-       this%proj_x(:, :, i) = this%proj_x(:, :, i) / sqrt(s)
-       this%proj_b(:, :, i) = this%proj_b(:, :, i) / sqrt(s)
-    else
-       ! Dependent: move the last vector into its place
-       this%proj_x(:, :, i) = this%proj_x(:, :, this%proj_m)
-       this%proj_b(:, :, i) = this%proj_b(:, :, this%proj_m)
-       this%proj_m = this%proj_m - 1
-    end if
+    n = this%dm%size()
+    associate (px => this%proj_x, pb => this%proj_b)
+      s0 = this%proj_dot(px(:, i), pb(:, i))
+      do j = 1, i - 1
+         alpha = this%proj_dot(px(:, i), pb(:, j))
+         do c = 1, 3
+            call field_add2s2(px(c, i), px(c, j), -alpha, n)
+            call field_add2s2(pb(c, i), pb(c, j), -alpha, n)
+         end do
+      end do
+      s = this%proj_dot(px(:, i), pb(:, i))
+      if (s .gt. dep_tol * s0) then
+         do c = 1, 3
+            if (NEKO_BCKND_DEVICE .eq. 1) then
+               call device_cmult(px(c, i)%x_d, 1.0_rp / sqrt(s), n)
+               call device_cmult(pb(c, i)%x_d, 1.0_rp / sqrt(s), n)
+            else
+               px(c, i)%x = px(c, i)%x / sqrt(s)
+               pb(c, i)%x = pb(c, i)%x / sqrt(s)
+            end if
+         end do
+      else
+         ! Dependent: move the last vector into its place
+         if (i .ne. this%proj_m) then
+            do c = 1, 3
+               call field_copy(px(c, i), px(c, this%proj_m), n)
+               call field_copy(pb(c, i), pb(c, this%proj_m), n)
+            end do
+         end if
+         this%proj_m = this%proj_m - 1
+      end if
+    end associate
   end subroutine solid_proj_orthonormalize
 
   !> Recompute B = K_T X with the current tangent and make the basis
@@ -653,19 +722,19 @@ contains
   !! with the time step, so this is done before every linear solve.
   subroutine solid_proj_refresh(this)
     class(solid_t), intent(inout) :: this
-    integer :: i, n, m_old
+    integer :: i, c, n, m_old
 
     n = this%dm%size()
     do i = 1, this%proj_m
-       call this%tangent%compute_vector(this%proj_b(:, 1, i), &
-            this%proj_b(:, 2, i), this%proj_b(:, 3, i), &
-            this%proj_x(:, 1, i), this%proj_x(:, 2, i), &
-            this%proj_x(:, 3, i), this%coef, this%msh, this%Xh)
-       call this%gs%op(this%proj_b(:, 1, i), n, GS_OP_ADD)
-       call this%gs%op(this%proj_b(:, 2, i), n, GS_OP_ADD)
-       call this%gs%op(this%proj_b(:, 3, i), n, GS_OP_ADD)
-       call this%bc_projector%apply(this%proj_b(:, 1, i), &
-            this%proj_b(:, 2, i), this%proj_b(:, 3, i), n)
+       call this%tangent%compute_vector(this%proj_b(1, i)%x, &
+            this%proj_b(2, i)%x, this%proj_b(3, i)%x, &
+            this%proj_x(1, i)%x, this%proj_x(2, i)%x, &
+            this%proj_x(3, i)%x, this%coef, this%msh, this%Xh)
+       do c = 1, 3
+          call this%gs%op(this%proj_b(c, i), GS_OP_ADD)
+       end do
+       call this%bc_projector%apply(this%proj_b(1, i)%x, &
+            this%proj_b(2, i)%x, this%proj_b(3, i)%x, n)
     end do
     i = 1
     do while (i .le. this%proj_m)
@@ -677,112 +746,138 @@ contains
   end subroutine solid_proj_refresh
 
   !> Split the right-hand side: xbar is the part of the solution in the
-  !! projection space, and K_T xbar is removed from the residual vectors
-  !! rx, ry, rz.
+  !! projection space, and K_T xbar is removed from the residual r.
   subroutine solid_proj_on(this)
     class(solid_t), intent(inout) :: this
     real(kind=rp) :: alpha
-    integer :: i, n
+    integer :: i, c, n
 
     n = this%dm%size()
-    this%proj_xbar = 0.0_rp
+    do c = 1, 3
+       call field_rzero(this%proj_xbar(c), n)
+    end do
     do i = 1, this%proj_m
-       alpha = glsc3(this%proj_x(:, 1, i), this%rx, this%coef%mult, n) + &
-            glsc3(this%proj_x(:, 2, i), this%ry, this%coef%mult, n) + &
-            glsc3(this%proj_x(:, 3, i), this%rz, this%coef%mult, n)
-       this%proj_xbar = this%proj_xbar + alpha * this%proj_x(:, :, i)
-       this%rx = this%rx - alpha * this%proj_b(:, 1, i)
-       this%ry = this%ry - alpha * this%proj_b(:, 2, i)
-       this%rz = this%rz - alpha * this%proj_b(:, 3, i)
+       alpha = this%proj_dot(this%proj_x(:, i), this%r)
+       do c = 1, 3
+          call field_add2s2(this%proj_xbar(c), this%proj_x(c, i), alpha, n)
+          call field_add2s2(this%r(c), this%proj_b(c, i), -alpha, n)
+       end do
     end do
   end subroutine solid_proj_on
 
-  !> Add the solved increment ddx, ddy, ddz to the projection space. A full
+  !> Add the solved increment dd to the projection space. A full
   !! space is emptied first.
   subroutine solid_proj_add(this)
     class(solid_t), intent(inout) :: this
-    integer :: m, n
+    integer :: m, c, n
 
     n = this%dm%size()
     if (this%proj_m .eq. this%proj_size) this%proj_m = 0
     this%proj_m = this%proj_m + 1
     m = this%proj_m
-    this%proj_x(:, 1, m) = reshape(this%ddx%x, [n])
-    this%proj_x(:, 2, m) = reshape(this%ddy%x, [n])
-    this%proj_x(:, 3, m) = reshape(this%ddz%x, [n])
-    call this%tangent%compute_vector(this%proj_b(:, 1, m), &
-         this%proj_b(:, 2, m), this%proj_b(:, 3, m), &
-         this%proj_x(:, 1, m), this%proj_x(:, 2, m), &
-         this%proj_x(:, 3, m), this%coef, this%msh, this%Xh)
-    call this%gs%op(this%proj_b(:, 1, m), n, GS_OP_ADD)
-    call this%gs%op(this%proj_b(:, 2, m), n, GS_OP_ADD)
-    call this%gs%op(this%proj_b(:, 3, m), n, GS_OP_ADD)
-    call this%bc_projector%apply(this%proj_b(:, 1, m), &
-         this%proj_b(:, 2, m), this%proj_b(:, 3, m), n)
+    do c = 1, 3
+       call field_copy(this%proj_x(c, m), this%dd(c), n)
+    end do
+    call this%tangent%compute_vector(this%proj_b(1, m)%x, &
+         this%proj_b(2, m)%x, this%proj_b(3, m)%x, &
+         this%proj_x(1, m)%x, this%proj_x(2, m)%x, &
+         this%proj_x(3, m)%x, this%coef, this%msh, this%Xh)
+    do c = 1, 3
+       call this%gs%op(this%proj_b(c, m), GS_OP_ADD)
+    end do
+    call this%bc_projector%apply(this%proj_b(1, m)%x, &
+         this%proj_b(2, m)%x, this%proj_b(3, m)%x, n)
     call this%proj_orthonormalize(m)
   end subroutine solid_proj_add
 
   !> Assembled residual of the trial state,
   !! R = c_m rho B a + F_int(d) - load_factor * (F_dead + F_interface),
-  !! with zeros at the fixed nodes. Updates the displacement gradient H.
+  !! with zeros at the fixed nodes, in r. Updates the displacement gradient
+  !! H. The loads are taken from fext.
   !! @param dynamic Include the inertia term.
   !! @param load_factor Scaling of the external loads.
   subroutine solid_residual(this, dynamic, load_factor)
     class(solid_t), intent(inout) :: this
     logical, intent(in) :: dynamic
     real(kind=rp), intent(in) :: load_factor
-    integer :: n
+    integer :: n, c
 
     n = this%dm%size()
-    call solid_internal_force(this%rx, this%ry, this%rz, this%H, &
-         this%dx%x, this%dy%x, this%dz%x, this%mat, this%coef)
+    call this%internal_force()
 
     if (dynamic .and. this%time_scheme .eq. SOLID_GENALPHA) then
        ! Generalized-alpha, divided by 1 - alpha_f:
        ! M ((2 - rho_inf) a^{n+1} + (2 rho_inf - 1) a^n)
        ! + (P - f)^{n+1} + rho_inf (P - f)^n = 0
-       this%sx = this%rx - load_factor * (this%fdead_x + this%fif_x)
-       this%sy = this%ry - load_factor * (this%fdead_y + this%fif_y)
-       this%sz = this%rz - load_factor * (this%fdead_z + this%fif_z)
-       this%rx = this%rx + this%rho_inf * this%sx_n + &
-            this%mat%rho * reshape(this%coef%B, [n]) * &
-            reshape((2.0_rp - this%rho_inf) * this%acx%x + &
-            (2.0_rp * this%rho_inf - 1.0_rp) * this%acx_n%x, [n])
-       this%ry = this%ry + this%rho_inf * this%sy_n + &
-            this%mat%rho * reshape(this%coef%B, [n]) * &
-            reshape((2.0_rp - this%rho_inf) * this%acy%x + &
-            (2.0_rp * this%rho_inf - 1.0_rp) * this%acy_n%x, [n])
-       this%rz = this%rz + this%rho_inf * this%sz_n + &
-            this%mat%rho * reshape(this%coef%B, [n]) * &
-            reshape((2.0_rp - this%rho_inf) * this%acz%x + &
-            (2.0_rp * this%rho_inf - 1.0_rp) * this%acz_n%x, [n])
+       do c = 1, 3
+          call field_copy(this%s(c), this%r(c), n)
+          call field_add2s2(this%s(c), this%fext(c), -load_factor, n)
+          call field_add2s2(this%r(c), this%s_n(c), this%rho_inf, n)
+       end do
+       call field_add3s2(this%work, this%acx, this%acx_n, &
+            2.0_rp - this%rho_inf, 2.0_rp * this%rho_inf - 1.0_rp, n)
+       call field_addcol3(this%r(1), this%rhoB, this%work, n)
+       call field_add3s2(this%work, this%acy, this%acy_n, &
+            2.0_rp - this%rho_inf, 2.0_rp * this%rho_inf - 1.0_rp, n)
+       call field_addcol3(this%r(2), this%rhoB, this%work, n)
+       call field_add3s2(this%work, this%acz, this%acz_n, &
+            2.0_rp - this%rho_inf, 2.0_rp * this%rho_inf - 1.0_rp, n)
+       call field_addcol3(this%r(3), this%rhoB, this%work, n)
     else if (dynamic) then
-       this%rx = this%rx + this%mat%rho * reshape(this%coef%B, [n]) * &
-            reshape(this%acx%x, [n])
-       this%ry = this%ry + this%mat%rho * reshape(this%coef%B, [n]) * &
-            reshape(this%acy%x, [n])
-       this%rz = this%rz + this%mat%rho * reshape(this%coef%B, [n]) * &
-            reshape(this%acz%x, [n])
+       call field_addcol3(this%r(1), this%rhoB, this%acx, n)
+       call field_addcol3(this%r(2), this%rhoB, this%acy, n)
+       call field_addcol3(this%r(3), this%rhoB, this%acz, n)
     end if
 
-    this%rx = this%rx - load_factor * (this%fdead_x + this%fif_x)
-    this%ry = this%ry - load_factor * (this%fdead_y + this%fif_y)
-    this%rz = this%rz - load_factor * (this%fdead_z + this%fif_z)
+    do c = 1, 3
+       call field_add2s2(this%r(c), this%fext(c), -load_factor, n)
+    end do
 
     if (dynamic .and. this%robin) then
-       this%rx = this%rx + reshape(this%rob_diag, [n]) * &
-            reshape(this%vx%x, [n]) - this%rob_fx
-       this%ry = this%ry + reshape(this%rob_diag, [n]) * &
-            reshape(this%vy%x, [n]) - this%rob_fy
-       this%rz = this%rz + reshape(this%rob_diag, [n]) * &
-            reshape(this%vz%x, [n]) - this%rob_fz
+       call field_addcol3(this%r(1), this%rob_diag, this%vx, n)
+       call field_addcol3(this%r(2), this%rob_diag, this%vy, n)
+       call field_addcol3(this%r(3), this%rob_diag, this%vz, n)
+       do c = 1, 3
+          call field_sub2(this%r(c), this%rob_f(c), n)
+       end do
     end if
 
-    call this%gs%op(this%rx, n, GS_OP_ADD)
-    call this%gs%op(this%ry, n, GS_OP_ADD)
-    call this%gs%op(this%rz, n, GS_OP_ADD)
-    call this%bc_projector%apply(this%rx, this%ry, this%rz, n)
+    do c = 1, 3
+       call this%gs%op(this%r(c), GS_OP_ADD)
+    end do
+    call this%bc_projector%apply(this%r(1)%x, this%r(2)%x, this%r(3)%x, n)
   end subroutine solid_residual
+
+  !> Element-local internal force of the trial displacement in r, and its
+  !! displacement gradient in H.
+  subroutine solid_internal_force_bcknd(this)
+    class(solid_t), intent(inout) :: this
+
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       call device_solid_internal_force(this%r(1)%x_d, this%r(2)%x_d, &
+            this%r(3)%x_d, this%H_d, this%dx%x_d, this%dy%x_d, this%dz%x_d, &
+            this%mat, this%coef)
+    else
+       call solid_internal_force(this%r(1)%x, this%r(2)%x, this%r(3)%x, &
+            this%H, this%dx%x, this%dy%x, this%dz%x, this%mat, this%coef)
+    end if
+  end subroutine solid_internal_force_bcknd
+
+  !> Time derivative at the new level,
+  !! dy = (b_0 y + b_1 y_n + b_2 y_nm) / dt.
+  subroutine solid_bdf_derivative(this, dy, y, y_n, y_nm, b, dt)
+    class(solid_t), intent(in) :: this
+    type(field_t), intent(inout) :: dy
+    type(field_t), intent(inout) :: y, y_n, y_nm
+    real(kind=rp), intent(in) :: b(0:2), dt
+    integer :: n
+
+    n = this%dm%size()
+    call field_cmult2(dy, y, b(0), n)
+    call field_add2s2(dy, y_n, b(1), n)
+    call field_add2s2(dy, y_nm, b(2), n)
+    call field_cmult(dy, 1.0_rp / dt, n)
+  end subroutine solid_bdf_derivative
 
   !> Build the preconditioner for a given mass coefficient. It is built
   !! again whenever the coefficient changes, that is when the time step
@@ -794,6 +889,10 @@ contains
     integer :: c
 
     call cfill(this%coef%h2, c0 * this%mat%rho, this%dm%size())
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       call device_memcpy(this%coef%h2, this%coef%h2_d, this%dm%size(), &
+            HOST_TO_DEVICE, .true.)
+    end if
     do c = 1, 3
        call precon_factory(this%pc(c)%pc, this%pc_type, this%coef, &
             this%bclst(c), this%pc_params)
@@ -802,8 +901,7 @@ contains
   end subroutine solid_pc_build
 
   !> Preconditioned conjugate gradient solve of K_T delta = r for the Newton
-  !! increment (ddx, ddy, ddz), with the right-hand side in (rx, ry, rz) and
-  !! a zero initial guess. Stops when the residual norm is below
+  !! increment dd, with the right-hand side in r and a zero initial guess. Stops when the residual norm is below
   !! ksp_abs_tol.
   !! @param iter Number of iterations taken.
   subroutine solid_pcg(this, iter)
@@ -816,27 +914,29 @@ contains
     n = this%dm%size()
     associate (r => this%cg_r, z => this%cg_z, p => this%cg_p, &
          w => this%cg_w)
-      r(:, 1) = this%rx
-      r(:, 2) = this%ry
-      r(:, 3) = this%rz
-      p = 0.0_rp
+      do c = 1, 3
+         call field_copy(r(c), this%r(c), n)
+         call field_rzero(p(c), n)
+      end do
       rtz = 1.0_rp
       do iter = 1, this%ksp_max_iter
          do c = 1, 3
-            call this%pc(c)%pc%solve(z(:, c), r(:, c), n)
+            call this%pc(c)%pc%solve(z(c)%x, r(c)%x, n)
          end do
          rtz_old = rtz
          rtz = this%proj_dot(r, z)
          beta = rtz / rtz_old
          if (iter .eq. 1) beta = 0.0_rp
-         p = z + beta * p
-
-         call this%tangent%compute_vector(w(:, 1), w(:, 2), w(:, 3), &
-              p(:, 1), p(:, 2), p(:, 3), this%coef, this%msh, this%Xh)
          do c = 1, 3
-            call this%gs%op(w(:, c), n, GS_OP_ADD)
+            call field_add2s1(p(c), z(c), beta, n)
          end do
-         call this%bc_projector%apply(w(:, 1), w(:, 2), w(:, 3), n)
+
+         call this%tangent%compute_vector(w(1)%x, w(2)%x, w(3)%x, &
+              p(1)%x, p(2)%x, p(3)%x, this%coef, this%msh, this%Xh)
+         do c = 1, 3
+            call this%gs%op(w(c), GS_OP_ADD)
+         end do
+         call this%bc_projector%apply(w(1)%x, w(2)%x, w(3)%x, n)
 
          pap = this%proj_dot(p, w)
          if (.not. (rtz .gt. 0.0_rp .and. pap .gt. 0.0_rp)) then
@@ -846,12 +946,12 @@ contains
             call neko_error(trim(log_buf))
          end if
          alpha = rtz / pap
-         this%ddx%x = this%ddx%x + alpha * reshape(p(:, 1), shape(this%ddx%x))
-         this%ddy%x = this%ddy%x + alpha * reshape(p(:, 2), shape(this%ddy%x))
-         this%ddz%x = this%ddz%x + alpha * reshape(p(:, 3), shape(this%ddz%x))
-         r = r - alpha * w
+         do c = 1, 3
+            call field_add2s2(this%dd(c), p(c), alpha, n)
+            call field_add2s2(r(c), w(c), -alpha, n)
+         end do
 
-         rnorm = this%norm(r(:, 1), r(:, 2), r(:, 3))
+         rnorm = this%norm(r)
          if (rnorm .le. this%ksp_abs_tol) return
       end do
     end associate
@@ -872,21 +972,20 @@ contains
     logical, intent(in) :: dynamic
     real(kind=rp), intent(in) :: load_factor
     real(kind=rp) :: rnorm, fnorm, c0, newton_tol, b(0:2), beta, gamma
-    integer :: it, n, cg_iter
+    integer :: it, n, c, cg_iter
     logical :: converged
     character(len=LOG_SIZE) :: log_buf
 
     n = this%dm%size()
 
     ! Reference norm: the assembled external load
-    this%rx = load_factor * (this%fdead_x + this%fif_x)
-    this%ry = load_factor * (this%fdead_y + this%fif_y)
-    this%rz = load_factor * (this%fdead_z + this%fif_z)
-    call this%gs%op(this%rx, n, GS_OP_ADD)
-    call this%gs%op(this%ry, n, GS_OP_ADD)
-    call this%gs%op(this%rz, n, GS_OP_ADD)
-    call this%bc_projector%apply(this%rx, this%ry, this%rz, n)
-    fnorm = this%norm(this%rx, this%ry, this%rz)
+    do c = 1, 3
+       call field_add3(this%fext(c), this%fdead(c), this%fif(c), n)
+       call field_cmult2(this%r(c), this%fext(c), load_factor, n)
+       call this%gs%op(this%r(c), GS_OP_ADD)
+    end do
+    call this%bc_projector%apply(this%r(1)%x, this%r(2)%x, this%r(3)%x, n)
+    fnorm = this%norm(this%r)
 
     c0 = 0.0_rp
     if (dynamic) then
@@ -912,7 +1011,7 @@ contains
     ! Robin term: dv/dd = 2 / dt for the Newmark scheme, b0 / dt for BDF2
     nullify(this%tangent%bdry)
     if (dynamic .and. this%robin) then
-       this%tangent%bdry => this%rob_diag
+       this%tangent%bdry => this%rob_diag%x
        this%tangent%bdry_coef = 2.0_rp / dt
        if (this%time_scheme .eq. SOLID_BDF2) then
           this%tangent%bdry_coef = b(0) / dt
@@ -925,47 +1024,38 @@ contains
     do it = 1, this%newton_max_iter + 1
        if (dynamic .and. this%time_scheme .eq. SOLID_GENALPHA) then
           ! Newmark relations with the beta and gamma of generalized-alpha
-          this%acx%x = (this%dx%x - this%dx_n%x - dt * this%vx_n%x) / &
-               (beta * dt**2) - (0.5_rp / beta - 1.0_rp) * this%acx_n%x
-          this%acy%x = (this%dy%x - this%dy_n%x - dt * this%vy_n%x) / &
-               (beta * dt**2) - (0.5_rp / beta - 1.0_rp) * this%acy_n%x
-          this%acz%x = (this%dz%x - this%dz_n%x - dt * this%vz_n%x) / &
-               (beta * dt**2) - (0.5_rp / beta - 1.0_rp) * this%acz_n%x
-          this%vx%x = this%vx_n%x + dt * ((1.0_rp - gamma) * this%acx_n%x + &
-               gamma * this%acx%x)
-          this%vy%x = this%vy_n%x + dt * ((1.0_rp - gamma) * this%acy_n%x + &
-               gamma * this%acy%x)
-          this%vz%x = this%vz_n%x + dt * ((1.0_rp - gamma) * this%acz_n%x + &
-               gamma * this%acz%x)
+          call genalpha_kinematics(this%acx, this%vx, this%dx, this%dx_n, &
+               this%vx_n, this%acx_n)
+          call genalpha_kinematics(this%acy, this%vy, this%dy, this%dy_n, &
+               this%vy_n, this%acy_n)
+          call genalpha_kinematics(this%acz, this%vz, this%dz, this%dz_n, &
+               this%vz_n, this%acz_n)
        else if (dynamic .and. this%time_scheme .eq. SOLID_BDF2) then
           ! BDF2 for the velocity and for the acceleration
-          this%vx%x = (b(0) * this%dx%x + b(1) * this%dx_n%x + &
-               b(2) * this%dx_nm%x) / dt
-          this%vy%x = (b(0) * this%dy%x + b(1) * this%dy_n%x + &
-               b(2) * this%dy_nm%x) / dt
-          this%vz%x = (b(0) * this%dz%x + b(1) * this%dz_n%x + &
-               b(2) * this%dz_nm%x) / dt
-          this%acx%x = (b(0) * this%vx%x + b(1) * this%vx_n%x + &
-               b(2) * this%vx_nm%x) / dt
-          this%acy%x = (b(0) * this%vy%x + b(1) * this%vy_n%x + &
-               b(2) * this%vy_nm%x) / dt
-          this%acz%x = (b(0) * this%vz%x + b(1) * this%vz_n%x + &
-               b(2) * this%vz_nm%x) / dt
+          call this%bdf_derivative(this%vx, this%dx, this%dx_n, this%dx_nm, &
+               b, dt)
+          call this%bdf_derivative(this%vy, this%dy, this%dy_n, this%dy_nm, &
+               b, dt)
+          call this%bdf_derivative(this%vz, this%dz, this%dz_n, this%dz_nm, &
+               b, dt)
+          call this%bdf_derivative(this%acx, this%vx, this%vx_n, this%vx_nm, &
+               b, dt)
+          call this%bdf_derivative(this%acy, this%vy, this%vy_n, this%vy_nm, &
+               b, dt)
+          call this%bdf_derivative(this%acz, this%vz, this%vz_n, this%vz_nm, &
+               b, dt)
        else if (dynamic) then
           ! Newmark, beta = 1/4, gamma = 1/2
-          this%acx%x = c0 * (this%dx%x - this%dx_n%x) - &
-               (4.0_rp / dt) * this%vx_n%x - this%acx_n%x
-          this%acy%x = c0 * (this%dy%x - this%dy_n%x) - &
-               (4.0_rp / dt) * this%vy_n%x - this%acy_n%x
-          this%acz%x = c0 * (this%dz%x - this%dz_n%x) - &
-               (4.0_rp / dt) * this%vz_n%x - this%acz_n%x
-          this%vx%x = this%vx_n%x + 0.5_rp * dt * (this%acx_n%x + this%acx%x)
-          this%vy%x = this%vy_n%x + 0.5_rp * dt * (this%acy_n%x + this%acy%x)
-          this%vz%x = this%vz_n%x + 0.5_rp * dt * (this%acz_n%x + this%acz%x)
+          call newmark_kinematics(this%acx, this%vx, this%dx, this%dx_n, &
+               this%vx_n, this%acx_n)
+          call newmark_kinematics(this%acy, this%vy, this%dy, this%dy_n, &
+               this%vy_n, this%acy_n)
+          call newmark_kinematics(this%acz, this%vz, this%dz, this%dz_n, &
+               this%vz_n, this%acz_n)
        end if
 
        call this%residual(dynamic, load_factor)
-       rnorm = this%norm(this%rx, this%ry, this%rz)
+       rnorm = this%norm(this%r)
        if (it .eq. 1) this%last_res_start = rnorm
 
        newton_tol = max(this%newton_abs_tol, this%newton_rel_tol * fnorm)
@@ -979,9 +1069,9 @@ contains
 
        ! K_T delta = -R, solved to a tolerance relative to the residual, but
        ! not further than a tenth of what Newton itself has to reach
-       this%rx = -this%rx
-       this%ry = -this%ry
-       this%rz = -this%rz
+       do c = 1, 3
+          call field_cmult(this%r(c), -1.0_rp, n)
+       end do
        this%ksp_abs_tol = max(this%ksp_rel_tol * rnorm, 0.1_rp * newton_tol)
        ! Take the part of the increment that lies in the space of the
        ! previous increments, and solve only for the rest, if it is above
@@ -989,29 +1079,26 @@ contains
        if (this%proj_size .gt. 0) then
           call this%proj_refresh()
           call this%proj_on()
-          rnorm = this%norm(this%rx, this%ry, this%rz)
+          rnorm = this%norm(this%r)
        end if
 
-       this%ddx%x = 0.0_rp
-       this%ddy%x = 0.0_rp
-       this%ddz%x = 0.0_rp
+       do c = 1, 3
+          call field_rzero(this%dd(c), n)
+       end do
        if (rnorm .gt. this%ksp_abs_tol) then
           call this%pcg(cg_iter)
           this%last_ksp_iter = this%last_ksp_iter + cg_iter
           if (this%proj_size .gt. 0) call this%proj_add()
        end if
        if (this%proj_size .gt. 0) then
-          this%ddx%x = this%ddx%x + reshape(this%proj_xbar(:, 1), &
-               shape(this%ddx%x))
-          this%ddy%x = this%ddy%x + reshape(this%proj_xbar(:, 2), &
-               shape(this%ddy%x))
-          this%ddz%x = this%ddz%x + reshape(this%proj_xbar(:, 3), &
-               shape(this%ddz%x))
+          do c = 1, 3
+             call field_add2(this%dd(c), this%proj_xbar(c), n)
+          end do
        end if
 
-       this%dx%x = this%dx%x + this%ddx%x
-       this%dy%x = this%dy%x + this%ddy%x
-       this%dz%x = this%dz%x + this%ddz%x
+       call field_add2(this%dx, this%dd(1), n)
+       call field_add2(this%dy, this%dd(2), n)
+       call field_add2(this%dz, this%dd(3), n)
     end do
 
     if (.not. converged) then
@@ -1023,17 +1110,51 @@ contains
 
     ! Velocity handed to the fluid
     if (dynamic .and. this%time_scheme .eq. SOLID_GENALPHA) then
-       this%vfx%x = (b(0) * this%dx%x + b(1) * this%dx_n%x + &
-            b(2) * this%dx_nm%x) / dt
-       this%vfy%x = (b(0) * this%dy%x + b(1) * this%dy_n%x + &
-            b(2) * this%dy_nm%x) / dt
-       this%vfz%x = (b(0) * this%dz%x + b(1) * this%dz_n%x + &
-            b(2) * this%dz_nm%x) / dt
+       call this%bdf_derivative(this%vfx, this%dx, this%dx_n, this%dx_nm, &
+            b, dt)
+       call this%bdf_derivative(this%vfy, this%dy, this%dy_n, this%dy_nm, &
+            b, dt)
+       call this%bdf_derivative(this%vfz, this%dz, this%dz_n, this%dz_nm, &
+            b, dt)
     else if (dynamic) then
-       this%vfx%x = this%vx%x
-       this%vfy%x = this%vy%x
-       this%vfz%x = this%vz%x
+       call field_copy(this%vfx, this%vx, n)
+       call field_copy(this%vfy, this%vy, n)
+       call field_copy(this%vfz, this%vz, n)
     end if
+
+  contains
+
+    !> Newmark relations of one component, beta = 1/4 and gamma = 1/2:
+    !! a = c0 (d - d_n) - 4 / dt v_n - a_n, v = v_n + dt / 2 (a_n + a).
+    subroutine newmark_kinematics(a, v, d, d_n, v_n, a_n)
+      type(field_t), intent(inout) :: a, v
+      type(field_t), intent(inout) :: d, d_n, v_n, a_n
+
+      call field_sub3(a, d, d_n, n)
+      call field_cmult(a, c0, n)
+      call field_add2s2(a, v_n, -4.0_rp / dt, n)
+      call field_sub2(a, a_n, n)
+      call field_add3(v, a_n, a, n)
+      call field_cmult(v, 0.5_rp * dt, n)
+      call field_add2(v, v_n, n)
+    end subroutine newmark_kinematics
+
+    !> Newmark relations of one component with the beta and gamma of
+    !! generalized-alpha:
+    !! a = (d - d_n - dt v_n) / (beta dt^2) - (1 / (2 beta) - 1) a_n,
+    !! v = v_n + dt ((1 - gamma) a_n + gamma a).
+    subroutine genalpha_kinematics(a, v, d, d_n, v_n, a_n)
+      type(field_t), intent(inout) :: a, v
+      type(field_t), intent(inout) :: d, d_n, v_n, a_n
+
+      call field_sub3(a, d, d_n, n)
+      call field_add2s2(a, v_n, -dt, n)
+      call field_cmult(a, 1.0_rp / (beta * dt**2), n)
+      call field_add2s2(a, a_n, -(0.5_rp / beta - 1.0_rp), n)
+      call field_add3s2(v, a_n, a, 1.0_rp - gamma, gamma, n)
+      call field_cmult(v, dt, n)
+      call field_add2(v, v_n, n)
+    end subroutine genalpha_kinematics
   end subroutine solid_newton
 
   !> Solve for the trial state at the new time level, starting from the
@@ -1085,30 +1206,32 @@ contains
   !> Accept the trial state as the new committed state.
   subroutine solid_commit(this)
     class(solid_t), intent(inout) :: this
+    integer :: n, c
 
-    this%dx_nm%x = this%dx_n%x
-    this%dy_nm%x = this%dy_n%x
-    this%dz_nm%x = this%dz_n%x
-    this%vx_nm%x = this%vx_n%x
-    this%vy_nm%x = this%vy_n%x
-    this%vz_nm%x = this%vz_n%x
+    n = this%dm%size()
+    call field_copy(this%dx_nm, this%dx_n, n)
+    call field_copy(this%dy_nm, this%dy_n, n)
+    call field_copy(this%dz_nm, this%dz_n, n)
+    call field_copy(this%vx_nm, this%vx_n, n)
+    call field_copy(this%vy_nm, this%vy_n, n)
+    call field_copy(this%vz_nm, this%vz_n, n)
     this%dt_prev = this%dt_trial
     this%n_commit = this%n_commit + 1
     if (this%time_scheme .eq. SOLID_GENALPHA) then
-       this%sx_n = this%sx
-       this%sy_n = this%sy
-       this%sz_n = this%sz
+       do c = 1, 3
+          call field_copy(this%s_n(c), this%s(c), n)
+       end do
     end if
 
-    this%dx_n%x = this%dx%x
-    this%dy_n%x = this%dy%x
-    this%dz_n%x = this%dz%x
-    this%vx_n%x = this%vx%x
-    this%vy_n%x = this%vy%x
-    this%vz_n%x = this%vz%x
-    this%acx_n%x = this%acx%x
-    this%acy_n%x = this%acy%x
-    this%acz_n%x = this%acz%x
+    call field_copy(this%dx_n, this%dx, n)
+    call field_copy(this%dy_n, this%dy, n)
+    call field_copy(this%dz_n, this%dz, n)
+    call field_copy(this%vx_n, this%vx, n)
+    call field_copy(this%vy_n, this%vy, n)
+    call field_copy(this%vz_n, this%vz, n)
+    call field_copy(this%acx_n, this%acx, n)
+    call field_copy(this%acy_n, this%acy, n)
+    call field_copy(this%acz_n, this%acz, n)
     this%chkp_state(1) = this%dt_prev
     this%chkp_state(2) = real(this%n_commit, kind=rp)
   end subroutine solid_commit
@@ -1126,25 +1249,43 @@ contains
     nglb = int(this%msh%glb_nelv, i8) * int(this%Xh%lxyz, i8)
     offset = int(this%msh%offset_el, i8) * int(this%Xh%lxyz, i8)
 
-    call payload%add_array('solid_dx_n', this%dx_n%x, nglb, offset)
-    call payload%add_array('solid_dy_n', this%dy_n%x, nglb, offset)
-    call payload%add_array('solid_dz_n', this%dz_n%x, nglb, offset)
-    call payload%add_array('solid_vx_n', this%vx_n%x, nglb, offset)
-    call payload%add_array('solid_vy_n', this%vy_n%x, nglb, offset)
-    call payload%add_array('solid_vz_n', this%vz_n%x, nglb, offset)
-    call payload%add_array('solid_acx_n', this%acx_n%x, nglb, offset)
-    call payload%add_array('solid_acy_n', this%acy_n%x, nglb, offset)
-    call payload%add_array('solid_acz_n', this%acz_n%x, nglb, offset)
-    call payload%add_array('solid_dx_nm', this%dx_nm%x, nglb, offset)
-    call payload%add_array('solid_dy_nm', this%dy_nm%x, nglb, offset)
-    call payload%add_array('solid_dz_nm', this%dz_nm%x, nglb, offset)
-    call payload%add_array('solid_vx_nm', this%vx_nm%x, nglb, offset)
-    call payload%add_array('solid_vy_nm', this%vy_nm%x, nglb, offset)
-    call payload%add_array('solid_vz_nm', this%vz_nm%x, nglb, offset)
+    call payload%add_array('solid_dx_n', this%dx_n%x, nglb, offset, &
+         device_ptr = this%dx_n%x_d)
+    call payload%add_array('solid_dy_n', this%dy_n%x, nglb, offset, &
+         device_ptr = this%dy_n%x_d)
+    call payload%add_array('solid_dz_n', this%dz_n%x, nglb, offset, &
+         device_ptr = this%dz_n%x_d)
+    call payload%add_array('solid_vx_n', this%vx_n%x, nglb, offset, &
+         device_ptr = this%vx_n%x_d)
+    call payload%add_array('solid_vy_n', this%vy_n%x, nglb, offset, &
+         device_ptr = this%vy_n%x_d)
+    call payload%add_array('solid_vz_n', this%vz_n%x, nglb, offset, &
+         device_ptr = this%vz_n%x_d)
+    call payload%add_array('solid_acx_n', this%acx_n%x, nglb, offset, &
+         device_ptr = this%acx_n%x_d)
+    call payload%add_array('solid_acy_n', this%acy_n%x, nglb, offset, &
+         device_ptr = this%acy_n%x_d)
+    call payload%add_array('solid_acz_n', this%acz_n%x, nglb, offset, &
+         device_ptr = this%acz_n%x_d)
+    call payload%add_array('solid_dx_nm', this%dx_nm%x, nglb, offset, &
+         device_ptr = this%dx_nm%x_d)
+    call payload%add_array('solid_dy_nm', this%dy_nm%x, nglb, offset, &
+         device_ptr = this%dy_nm%x_d)
+    call payload%add_array('solid_dz_nm', this%dz_nm%x, nglb, offset, &
+         device_ptr = this%dz_nm%x_d)
+    call payload%add_array('solid_vx_nm', this%vx_nm%x, nglb, offset, &
+         device_ptr = this%vx_nm%x_d)
+    call payload%add_array('solid_vy_nm', this%vy_nm%x, nglb, offset, &
+         device_ptr = this%vy_nm%x_d)
+    call payload%add_array('solid_vz_nm', this%vz_nm%x, nglb, offset, &
+         device_ptr = this%vz_nm%x_d)
     if (this%time_scheme .eq. SOLID_GENALPHA) then
-       call payload%add_array('solid_sx_n', this%sx_n, nglb, offset)
-       call payload%add_array('solid_sy_n', this%sy_n, nglb, offset)
-       call payload%add_array('solid_sz_n', this%sz_n, nglb, offset)
+       call payload%add_array('solid_sx_n', this%s_n(1)%x, nglb, offset, &
+            device_ptr = this%s_n(1)%x_d)
+       call payload%add_array('solid_sy_n', this%s_n(2)%x, nglb, offset, &
+            device_ptr = this%s_n(2)%x_d)
+       call payload%add_array('solid_sz_n', this%s_n(3)%x, nglb, offset, &
+            device_ptr = this%s_n(3)%x_d)
     end if
     this%chkp_state(3) = real(this%time_scheme, kind=rp)
     call payload%add_array('solid_state', this%chkp_state, &
@@ -1154,6 +1295,7 @@ contains
   !> Continue from the committed state read from a checkpoint.
   subroutine solid_restart(this)
     class(solid_t), intent(inout) :: this
+    integer :: n, c
 
     if (nint(this%chkp_state(3)) .ne. this%time_scheme) then
        call neko_error('solid: the checkpoint was written with another ' // &
@@ -1162,20 +1304,42 @@ contains
     this%dt_prev = this%chkp_state(1)
     this%n_commit = nint(this%chkp_state(2))
 
-    this%dx%x = this%dx_n%x
-    this%dy%x = this%dy_n%x
-    this%dz%x = this%dz_n%x
-    this%vx%x = this%vx_n%x
-    this%vy%x = this%vy_n%x
-    this%vz%x = this%vz_n%x
-    this%acx%x = this%acx_n%x
-    this%acy%x = this%acy_n%x
-    this%acz%x = this%acz_n%x
+    ! The checkpoint was read into the host arrays
+    call this%dx_n%copy_from(HOST_TO_DEVICE, .false.)
+    call this%dy_n%copy_from(HOST_TO_DEVICE, .false.)
+    call this%dz_n%copy_from(HOST_TO_DEVICE, .false.)
+    call this%vx_n%copy_from(HOST_TO_DEVICE, .false.)
+    call this%vy_n%copy_from(HOST_TO_DEVICE, .false.)
+    call this%vz_n%copy_from(HOST_TO_DEVICE, .false.)
+    call this%acx_n%copy_from(HOST_TO_DEVICE, .false.)
+    call this%acy_n%copy_from(HOST_TO_DEVICE, .false.)
+    call this%acz_n%copy_from(HOST_TO_DEVICE, .false.)
+    call this%dx_nm%copy_from(HOST_TO_DEVICE, .false.)
+    call this%dy_nm%copy_from(HOST_TO_DEVICE, .false.)
+    call this%dz_nm%copy_from(HOST_TO_DEVICE, .false.)
+    call this%vx_nm%copy_from(HOST_TO_DEVICE, .false.)
+    call this%vy_nm%copy_from(HOST_TO_DEVICE, .false.)
+    call this%vz_nm%copy_from(HOST_TO_DEVICE, .true.)
+    if (this%time_scheme .eq. SOLID_GENALPHA) then
+       do c = 1, 3
+          call this%s_n(c)%copy_from(HOST_TO_DEVICE, .true.)
+       end do
+    end if
+
+    n = this%dm%size()
+    call field_copy(this%dx, this%dx_n, n)
+    call field_copy(this%dy, this%dy_n, n)
+    call field_copy(this%dz, this%dz_n, n)
+    call field_copy(this%vx, this%vx_n, n)
+    call field_copy(this%vy, this%vy_n, n)
+    call field_copy(this%vz, this%vz_n, n)
+    call field_copy(this%acx, this%acx_n, n)
+    call field_copy(this%acy, this%acy_n, n)
+    call field_copy(this%acz, this%acz_n, n)
 
     ! Displacement gradient of this state, which the interface load of the
     ! next solve is formed with
-    call solid_internal_force(this%rx, this%ry, this%rz, this%H, &
-         this%dx%x, this%dy%x, this%dz%x, this%mat, this%coef)
+    call this%internal_force()
   end subroutine solid_restart
 
   !> Set the interface load from the Cauchy stress of the fluid.
@@ -1185,6 +1349,11 @@ contains
   !! deformation gradient. The linear material uses F = I.
   !! @param sig Fluid Cauchy stress at the interface facet nodes,
   !! sig(:, m) = (s11, s22, s33, s12, s13, s23).
+  !! @note Device port: the facet loop runs on the host in a device build.
+  !! For StVK the displacement gradient H is copied device to host before
+  !! it (whole solid, 9 values per node), and the load is copied host to
+  !! device after it, in every sub-iteration. It can be ported with a
+  !! facet kernel. Not done: needs profiling on a GPU first.
   subroutine solid_set_interface_stress(this, sig)
     class(solid_t), intent(inout) :: this
     real(kind=rp), intent(in) :: sig(6, this%n_if)
@@ -1192,9 +1361,15 @@ contains
     integer :: m, k, idx(4), lx, i
 
     lx = this%Xh%lx
-    this%fif_x = 0.0_rp
-    this%fif_y = 0.0_rp
-    this%fif_z = 0.0_rp
+    do i = 1, 3
+       this%fif(i)%x = 0.0_rp
+    end do
+    ! The loop below runs on the host and reads the displacement gradient
+    if (NEKO_BCKND_DEVICE .eq. 1 .and. &
+         this%mat%law .ne. SOLID_MATERIAL_LINEAR) then
+       call device_memcpy(this%H_flat, this%H_d, size(this%H_flat), &
+            DEVICE_TO_HOST, .true.)
+    end if
 
     do m = 1, this%n_if
        k = this%bc_interface%facet_node_msk(m)
@@ -1228,9 +1403,12 @@ contains
        t(2) = sig(4, m) * nda(1) + sig(2, m) * nda(2) + sig(6, m) * nda(3)
        t(3) = sig(5, m) * nda(1) + sig(6, m) * nda(2) + sig(3, m) * nda(3)
 
-       this%fif_x(k) = this%fif_x(k) + t(1)
-       this%fif_y(k) = this%fif_y(k) + t(2)
-       this%fif_z(k) = this%fif_z(k) + t(3)
+       this%fif(1)%x(k, 1, 1, 1) = this%fif(1)%x(k, 1, 1, 1) + t(1)
+       this%fif(2)%x(k, 1, 1, 1) = this%fif(2)%x(k, 1, 1, 1) + t(2)
+       this%fif(3)%x(k, 1, 1, 1) = this%fif(3)%x(k, 1, 1, 1) + t(3)
+    end do
+    do i = 1, 3
+       call this%fif(i)%copy_from(HOST_TO_DEVICE, i .eq. 3)
     end do
   end subroutine solid_set_interface_stress
 
@@ -1239,29 +1417,38 @@ contains
   !! when the solid and the fluid velocity agree.
   !! @param alpha Coefficient, mass per area and time.
   !! @param vf Fluid velocity at the interface facet nodes.
+  !! @note Device port: the facet loop runs on the host in a device build,
+  !! with host to device copies of the diagonal and the load in every
+  !! sub-iteration. It can be ported together with set_interface_stress.
+  !! Needs profiling first.
   subroutine solid_set_interface_robin(this, alpha, vf)
     class(solid_t), intent(inout) :: this
     real(kind=rp), intent(in) :: alpha
     real(kind=rp), intent(in) :: vf(3, this%n_if)
     real(kind=rp) :: area
-    integer :: m, k, idx(4), lx
+    integer :: m, k, idx(4), lx, c
 
     lx = this%Xh%lx
     this%robin = alpha .gt. 0.0_rp
-    this%rob_diag = 0.0_rp
-    this%rob_fx = 0.0_rp
-    this%rob_fy = 0.0_rp
-    this%rob_fz = 0.0_rp
+    this%rob_diag%x = 0.0_rp
+    do c = 1, 3
+       this%rob_f(c)%x = 0.0_rp
+    end do
     do m = 1, this%n_if
        k = this%bc_interface%facet_node_msk(m)
        idx = nonlinear_index(k, lx, lx, lx)
        area = this%coef%get_area(idx(1), idx(2), idx(3), idx(4), &
             this%bc_interface%facet(m))
-       this%rob_diag(idx(1), idx(2), idx(3), idx(4)) = &
-            this%rob_diag(idx(1), idx(2), idx(3), idx(4)) + alpha * area
-       this%rob_fx(k) = this%rob_fx(k) + alpha * area * vf(1, m)
-       this%rob_fy(k) = this%rob_fy(k) + alpha * area * vf(2, m)
-       this%rob_fz(k) = this%rob_fz(k) + alpha * area * vf(3, m)
+       this%rob_diag%x(idx(1), idx(2), idx(3), idx(4)) = &
+            this%rob_diag%x(idx(1), idx(2), idx(3), idx(4)) + alpha * area
+       do c = 1, 3
+          this%rob_f(c)%x(k, 1, 1, 1) = this%rob_f(c)%x(k, 1, 1, 1) + &
+               alpha * area * vf(c, m)
+       end do
+    end do
+    call this%rob_diag%copy_from(HOST_TO_DEVICE, .false.)
+    do c = 1, 3
+       call this%rob_f(c)%copy_from(HOST_TO_DEVICE, c .eq. 3)
     end do
   end subroutine solid_set_interface_robin
 
@@ -1277,6 +1464,9 @@ contains
     type(file_t) :: out_file
     type(field_list_t) :: list
 
+    call this%dx%copy_from(DEVICE_TO_HOST, .false.)
+    call this%dy%copy_from(DEVICE_TO_HOST, .false.)
+    call this%dz%copy_from(DEVICE_TO_HOST, .true.)
     call list%init(3)
     call list%assign_to_field(1, this%dx)
     call list%assign_to_field(2, this%dy)
@@ -1313,7 +1503,7 @@ contains
   !> Destructor.
   subroutine solid_free(this)
     class(solid_t), intent(inout) :: this
-    integer :: c
+    integer :: c, j
 
     do c = 1, 3
        if (allocated(this%pc(c)%pc)) then
@@ -1321,10 +1511,24 @@ contains
           deallocate(this%pc(c)%pc)
        end if
     end do
-    if (allocated(this%cg_r)) deallocate(this%cg_r)
-    if (allocated(this%cg_z)) deallocate(this%cg_z)
-    if (allocated(this%cg_p)) deallocate(this%cg_p)
-    if (allocated(this%cg_w)) deallocate(this%cg_w)
+    do c = 1, 3
+       call this%cg_r(c)%free()
+       call this%cg_z(c)%free()
+       call this%cg_p(c)%free()
+       call this%cg_w(c)%free()
+       call this%dd(c)%free()
+       call this%fdead(c)%free()
+       call this%fif(c)%free()
+       call this%fext(c)%free()
+       call this%rob_f(c)%free()
+       call this%r(c)%free()
+       call this%s(c)%free()
+       call this%s_n(c)%free()
+       call this%proj_xbar(c)%free()
+    end do
+    call this%rob_diag%free()
+    call this%rhoB%free()
+    call this%work%free()
     call this%bc_projector%free()
     do c = 1, 3
        call this%bclst(c)%free()
@@ -1333,10 +1537,25 @@ contains
     call this%bc_interface%free()
     nullify(this%tangent%H)
     nullify(this%tangent%mat)
-    if (allocated(this%H)) deallocate(this%H)
-    if (allocated(this%proj_x)) deallocate(this%proj_x)
-    if (allocated(this%proj_b)) deallocate(this%proj_b)
-    if (allocated(this%proj_xbar)) deallocate(this%proj_xbar)
+    nullify(this%tangent%bdry)
+    this%tangent%H_d = c_null_ptr
+    nullify(this%H)
+    if (associated(this%H_flat)) then
+       if (NEKO_BCKND_DEVICE .eq. 1) then
+          call device_unmap(this%H_flat, this%H_d)
+       end if
+       deallocate(this%H_flat)
+    end if
+    if (allocated(this%proj_x)) then
+       do j = 1, size(this%proj_x, 2)
+          do c = 1, 3
+             call this%proj_x(c, j)%free()
+             call this%proj_b(c, j)%free()
+          end do
+       end do
+       deallocate(this%proj_x)
+       deallocate(this%proj_b)
+    end if
     call this%dx%free()
     call this%dy%free()
     call this%dz%free()
@@ -1356,8 +1575,6 @@ contains
     call this%vfx%free()
     call this%vfy%free()
     call this%vfz%free()
-    if (allocated(this%sx)) deallocate(this%sx, this%sy, this%sz)
-    if (allocated(this%sx_n)) deallocate(this%sx_n, this%sy_n, this%sz_n)
     call this%dx_nm%free()
     call this%dy_nm%free()
     call this%dz_nm%free()
@@ -1366,9 +1583,6 @@ contains
     call this%vz_nm%free()
     call this%acy_n%free()
     call this%acz_n%free()
-    call this%ddx%free()
-    call this%ddy%free()
-    call this%ddz%free()
     call this%coef%free()
     call this%gs%free()
     call this%dm%free()

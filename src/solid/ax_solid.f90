@@ -41,6 +41,11 @@ module ax_solid
   use utils, only : neko_error
   use solid_material, only : solid_material_t
   use solid_operators, only : solid_tangent_apply
+  use solid_operators_device, only : device_solid_tangent_apply
+  use neko_config, only : NEKO_BCKND_DEVICE
+  use device, only : device_get_ptr
+  use device_math, only : device_addcol3s2
+  use, intrinsic :: iso_c_binding, only : c_ptr, c_null_ptr
   implicit none
   private
 
@@ -49,11 +54,14 @@ module ax_solid
   type, public, extends(ax_t) :: ax_solid_t
      !> Displacement gradient of the linearisation state.
      real(kind=rp), pointer :: H(:, :, :, :, :, :) => null()
+     !> Device pointer of H.
+     type(c_ptr) :: H_d = c_null_ptr
      !> The material.
      type(solid_material_t), pointer :: mat => null()
      !> Coefficient of the mass term, 0 for a static problem.
      real(kind=rp) :: mass_coef = 0.0_rp
-     !> Diagonal boundary term bdry_coef * bdry, element-local, if set.
+     !> Diagonal boundary term bdry_coef * bdry, element-local, if set. On
+     !! a device the array must be mapped.
      real(kind=rp), pointer :: bdry(:, :, :, :) => null()
      real(kind=rp) :: bdry_coef = 0.0_rp
    contains
@@ -88,6 +96,34 @@ contains
     real(kind=rp), intent(in) :: v(Xh%lx, Xh%ly, Xh%lz, msh%nelv)
     real(kind=rp), intent(in) :: w(Xh%lx, Xh%ly, Xh%lz, msh%nelv)
     real(kind=rp) :: c
+    type(c_ptr) :: au_d, av_d, aw_d, u_d, v_d, w_d, bdry_d
+    integer :: n
+
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       n = coef%dof%size()
+       au_d = device_get_ptr(au)
+       av_d = device_get_ptr(av)
+       aw_d = device_get_ptr(aw)
+       u_d = device_get_ptr(u)
+       v_d = device_get_ptr(v)
+       w_d = device_get_ptr(w)
+
+       call device_solid_tangent_apply(au_d, av_d, aw_d, u_d, v_d, w_d, &
+            this%H_d, this%mat, coef)
+
+       c = this%mass_coef * this%mat%rho
+       call device_addcol3s2(au_d, coef%B_d, u_d, c, n)
+       call device_addcol3s2(av_d, coef%B_d, v_d, c, n)
+       call device_addcol3s2(aw_d, coef%B_d, w_d, c, n)
+
+       if (associated(this%bdry)) then
+          bdry_d = device_get_ptr(this%bdry)
+          call device_addcol3s2(au_d, bdry_d, u_d, this%bdry_coef, n)
+          call device_addcol3s2(av_d, bdry_d, v_d, this%bdry_coef, n)
+          call device_addcol3s2(aw_d, bdry_d, w_d, this%bdry_coef, n)
+       end if
+       return
+    end if
 
     call solid_tangent_apply(au, av, aw, u, v, w, this%H, this%mat, coef)
 

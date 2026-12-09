@@ -39,15 +39,20 @@
 !! mesh is integrated with the rule that gives the velocity the solid hands
 !! over, so the fluid interface follows the solid exactly: Crank-Nicolson
 !! for the Newmark solid, BDF2 for the BDF2 and generalized-alpha solids.
-!! CPU only. Restart from HDF5 checkpoints only.
+!! Runs on the CPU and on CUDA and HIP devices; the quasi-Newton update
+!! acts on the interface values on the host. Restart from HDF5 checkpoints
+!! only.
 module fluid_pnpn_fsi_flexible
   use fluid_pnpn, only : fluid_pnpn_t
   use solid, only : solid_t
   use ale_mesh_extension, only : ale_mesh_extension_t, ALE_EXT_ELASTICITY
   use ale_routines_cpu, only : update_ale_mesh_bdf_cpu
+  use ale_routines_device, only : update_ale_mesh_bdf_device
   use global_interpolation, only : global_interpolation_t
   use field, only : field_t
-  use field_math, only : field_copy, field_rzero
+  use field_math, only : field_copy, field_rzero, field_cmult, field_add2, &
+       field_sub2, field_col2, field_masked_scatter_copy_0
+  use device, only : device_memcpy, HOST_TO_DEVICE, DEVICE_TO_HOST
   use operators, only : strain_rate
   use num_types, only : rp, dp, i8
   use neko_config, only : NEKO_BCKND_DEVICE
@@ -63,6 +68,7 @@ module fluid_pnpn_fsi_flexible
   use checkpoint, only : chkp_t
   use checkpoint_payload, only : checkpoint_payload_t
   use math, only : copy, glsc3, glsum
+  use device_math, only : device_copy
   use comm, only : pe_rank, NEKO_COMM
   use file, only : file_t
   use vector, only : vector_t
@@ -117,7 +123,10 @@ module fluid_pnpn_fsi_flexible
      real(kind=rp), allocatable :: wgt_area(:)
      real(kind=rp) :: if_area
      !> Fluid stress at the solid interface facet nodes.
-     real(kind=rp), allocatable :: sig(:, :), sig_k(:)
+     real(kind=rp), allocatable :: sig(:, :)
+     !> Transfer buffers, mapped to the device: values at the fluid
+     !! interface nodes and at the solid interface facet nodes.
+     type(vector_t) :: buf_f, buf_s
      !> Fluid stress fields.
      type(field_t) :: s11, s22, s33, s12, s13, s23
 
@@ -214,6 +223,9 @@ module fluid_pnpn_fsi_flexible
      procedure, pass(this), private :: transfer_stress => flex_transfer_stress
      procedure, pass(this), private :: transfer_velocity => &
           flex_transfer_velocity
+     procedure, pass(this), private :: push_interface_velocity => &
+          flex_push_interface_velocity
+     procedure, pass(this), private :: save_mesh => flex_save_mesh
      procedure, pass(this), private :: log_settings => flex_log_settings
      procedure, pass(this), private :: interface_dot => flex_interface_dot
      procedure, pass(this), private :: interface_rms => flex_interface_rms
@@ -320,9 +332,6 @@ contains
     call this%fluid_pnpn_t%init(msh, lx, params, numerics_params, user, &
          chkp, output_boundary)
 
-    if (NEKO_BCKND_DEVICE .eq. 1) then
-       call neko_error("pnpn_fsi_flexible: only the CPU backend is supported")
-    end if
     if (this%freeze) then
        call neko_error("pnpn_fsi_flexible does not support case.fluid.freeze")
     end if
@@ -502,10 +511,9 @@ contains
             trim(log_buf))
        call this%mesh_z_lag(i)%init(this%dm_Xh, 'fsi_mesh_z_lag' // &
             trim(log_buf))
-       call copy(this%mesh_x_lag(i)%x, this%c_Xh%dof%x%x, n)
-       call copy(this%mesh_y_lag(i)%x, this%c_Xh%dof%y%x, n)
-       call copy(this%mesh_z_lag(i)%x, this%c_Xh%dof%z%x, n)
+       call this%save_mesh(i)
     end do
+    call this%buf_f%init(n_f)
 
     this%method_name = method
     this%results_name = fname
@@ -549,7 +557,8 @@ contains
     call this%fluid_to_solid%init(this%dm_Xh)
     call this%fluid_to_solid%find_points(this%solid%if_x, this%solid%if_y, &
          this%solid%if_z, this%solid%n_if)
-    allocate(this%sig(6, this%solid%n_if), this%sig_k(this%solid%n_if))
+    allocate(this%sig(6, this%solid%n_if))
+    call this%buf_s%init(this%solid%n_if)
     allocate(this%vf(3, this%solid%n_if))
 
     call this%chkp_register()
@@ -691,11 +700,13 @@ contains
 
     call this%fluid_pnpn_t%restart(chkp)
 
-    ! x^n is the mesh of the checkpoint
+    ! x^n is the mesh of the checkpoint; x^{n-1} was read into the host
+    ! arrays
     n = this%dm_Xh%size()
-    call copy(this%mesh_x_lag(1)%x, this%c_Xh%dof%x%x, n)
-    call copy(this%mesh_y_lag(1)%x, this%c_Xh%dof%y%x, n)
-    call copy(this%mesh_z_lag(1)%x, this%c_Xh%dof%z%x, n)
+    call this%save_mesh(1)
+    call this%mesh_x_lag(2)%copy_from(HOST_TO_DEVICE, .false.)
+    call this%mesh_y_lag(2)%copy_from(HOST_TO_DEVICE, .false.)
+    call this%mesh_z_lag(2)%copy_from(HOST_TO_DEVICE, .true.)
 
     call this%solid%restart()
     call this%chkp_unpack()
@@ -750,6 +761,13 @@ contains
   !! column first. A column that is nearly linearly dependent on newer ones
   !! is left out, see iqn_filter.
   !! @param ncol Number of columns in V and W.
+  !! @note Device port: the quasi-Newton method (this routine, iqn_qr,
+  !! mvj_apply, mvj_end_step, iqn_end_step and interface_dot) runs on the
+  !! host in a device build. It works on interface vectors only (interface
+  !! nodes times three, a few columns). It can be ported with device mapped
+  !! columns and device_glsc3. Not done: profile on a GPU first, the cost
+  !! to weigh is the copies in interface_evaluate and
+  !! push_interface_velocity in every sub-iteration.
   subroutine flex_iqn_update(this, ncol)
     class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
     integer, intent(in) :: ncol
@@ -906,9 +924,62 @@ contains
   subroutine flex_solve_mesh_velocity(this)
     class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
 
+    call this%push_interface_velocity()
     call this%extension%solve(this%ale%wm_x, this%ale%wm_y, this%ale%wm_z, &
          this%vg_x, this%vg_y, this%vg_z, this%ale)
   end subroutine flex_solve_mesh_velocity
+
+  !> Copy the interface velocity iterate, which is kept on the host, to the
+  !! moving boundary nodes of its device fields.
+  !! @note Device port: one host to device copy of the interface values in
+  !! every sub-iteration. It goes away if the quasi-Newton method is
+  !! ported, see iqn_update. Needs profiling first.
+  subroutine flex_push_interface_velocity(this)
+    class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
+    integer :: n, n_f
+
+    if (NEKO_BCKND_DEVICE .ne. 1) return
+    n = this%dm_Xh%size()
+    n_f = this%ale%bc_moving%msk(0)
+    if (n_f .eq. 0) return
+
+    call push(this%vg_x)
+    call push(this%vg_y)
+    call push(this%vg_z)
+
+  contains
+
+    subroutine push(vg)
+      type(field_t), intent(inout) :: vg
+      integer :: i
+
+      do i = 1, n_f
+         this%buf_f%x(i) = vg%x(this%ale%bc_moving%msk(i), 1, 1, 1)
+      end do
+      call device_memcpy(this%buf_f%x, this%buf_f%x_d, n_f, HOST_TO_DEVICE, &
+           .false.)
+      call field_masked_scatter_copy_0(vg, this%buf_f%x, &
+           this%ale%bc_moving%msk, n, n_f)
+    end subroutine push
+  end subroutine flex_push_interface_velocity
+
+  !> Copy the mesh coordinates to entry `lag` of their history.
+  subroutine flex_save_mesh(this, lag)
+    class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
+    integer, intent(in) :: lag
+    integer :: n
+
+    n = this%dm_Xh%size()
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       call device_copy(this%mesh_x_lag(lag)%x_d, this%c_Xh%dof%x%x_d, n)
+       call device_copy(this%mesh_y_lag(lag)%x_d, this%c_Xh%dof%y%x_d, n)
+       call device_copy(this%mesh_z_lag(lag)%x_d, this%c_Xh%dof%z%x_d, n)
+    else
+       call copy(this%mesh_x_lag(lag)%x, this%c_Xh%dof%x%x, n)
+       call copy(this%mesh_y_lag(lag)%x, this%c_Xh%dof%y%x, n)
+       call copy(this%mesh_z_lag(lag)%x, this%c_Xh%dof%z%x, n)
+    end if
+  end subroutine flex_save_mesh
 
   !> Right-hand side of the fluid with the current iterate.
   !! @details The terms that `assemble_rhs` extrapolates in time (advection,
@@ -936,9 +1007,12 @@ contains
     call this%adv%compute(this%u, this%v, this%w, this%f_x, this%f_y, &
          this%f_z, this%Xh, this%c_Xh, n)
 
-    this%f_x%x = rho * this%f_x%x + this%fx_bdf%x
-    this%f_y%x = rho * this%f_y%x + this%fy_bdf%x
-    this%f_z%x = rho * this%f_z%x + this%fz_bdf%x
+    call field_cmult(this%f_x, rho, n)
+    call field_cmult(this%f_y, rho, n)
+    call field_cmult(this%f_z, rho, n)
+    call field_add2(this%f_x, this%fx_bdf, n)
+    call field_add2(this%f_y, this%fy_bdf, n)
+    call field_add2(this%f_z, this%fz_bdf, n)
 
     call this%source_term%compute(time, extrapolate = .false., &
          scale = this%rho)
@@ -961,9 +1035,17 @@ contains
     beta = 0.0_rp
     if (this%solid%bdf_kinematics) then
        beta(0:2) = this%solid%bdf_coeffs(real(time%dt, kind=rp))
-       call update_ale_mesh_bdf_cpu(this%c_Xh, this%ale%wm_x, &
-            this%ale%wm_y, this%ale%wm_z, this%mesh_x_lag, this%mesh_y_lag, &
-            this%mesh_z_lag, real(time%dt, kind=rp) / beta(0), beta, 2)
+       if (NEKO_BCKND_DEVICE .eq. 1) then
+          call update_ale_mesh_bdf_device(this%c_Xh, this%ale%wm_x, &
+               this%ale%wm_y, this%ale%wm_z, this%mesh_x_lag, &
+               this%mesh_y_lag, this%mesh_z_lag, &
+               real(time%dt, kind=rp) / beta(0), beta, 2)
+       else
+          call update_ale_mesh_bdf_cpu(this%c_Xh, this%ale%wm_x, &
+               this%ale%wm_y, this%ale%wm_z, this%mesh_x_lag, &
+               this%mesh_y_lag, this%mesh_z_lag, &
+               real(time%dt, kind=rp) / beta(0), beta, 2)
+       end if
     else
        call this%ale%advance_mesh_implicit(this%c_Xh, time, beta, &
             this%ext_bdf%nadv, this%mesh_x_lag(1:1), this%mesh_y_lag(1:1), &
@@ -974,40 +1056,88 @@ contains
   !> Fluid Cauchy stress, sigma = -p I + 2 mu S, sent to the solid.
   subroutine flex_transfer_stress(this)
     class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
+    integer :: n
 
-    call strain_rate(this%s11%x, this%s22%x, this%s33%x, this%s12%x, &
-         this%s13%x, this%s23%x, this%u%x, this%v%x, this%w%x, this%c_Xh)
+    n = this%dm_Xh%size()
+    call strain_rate(this%s11, this%s22, this%s33, this%s12, this%s13, &
+         this%s23, this%u, this%v, this%w, this%c_Xh)
 
-    this%s11%x = 2.0_rp * this%mu%x * this%s11%x - this%p%x
-    this%s22%x = 2.0_rp * this%mu%x * this%s22%x - this%p%x
-    this%s33%x = 2.0_rp * this%mu%x * this%s33%x - this%p%x
-    this%s12%x = 2.0_rp * this%mu%x * this%s12%x
-    this%s13%x = 2.0_rp * this%mu%x * this%s13%x
-    this%s23%x = 2.0_rp * this%mu%x * this%s23%x
+    call stress_component(this%s11, .true.)
+    call stress_component(this%s22, .true.)
+    call stress_component(this%s33, .true.)
+    call stress_component(this%s12, .false.)
+    call stress_component(this%s13, .false.)
+    call stress_component(this%s23, .false.)
 
-    call this%fluid_to_solid%evaluate(this%sig_k, this%s11%x, .true.)
-    this%sig(1, :) = this%sig_k
-    call this%fluid_to_solid%evaluate(this%sig_k, this%s22%x, .true.)
-    this%sig(2, :) = this%sig_k
-    call this%fluid_to_solid%evaluate(this%sig_k, this%s33%x, .true.)
-    this%sig(3, :) = this%sig_k
-    call this%fluid_to_solid%evaluate(this%sig_k, this%s12%x, .true.)
-    this%sig(4, :) = this%sig_k
-    call this%fluid_to_solid%evaluate(this%sig_k, this%s13%x, .true.)
-    this%sig(5, :) = this%sig_k
-    call this%fluid_to_solid%evaluate(this%sig_k, this%s23%x, .true.)
-    this%sig(6, :) = this%sig_k
+    call interface_evaluate(this%fluid_to_solid, this%sig(1, :), this%s11, &
+         this%buf_s)
+    call interface_evaluate(this%fluid_to_solid, this%sig(2, :), this%s22, &
+         this%buf_s)
+    call interface_evaluate(this%fluid_to_solid, this%sig(3, :), this%s33, &
+         this%buf_s)
+    call interface_evaluate(this%fluid_to_solid, this%sig(4, :), this%s12, &
+         this%buf_s)
+    call interface_evaluate(this%fluid_to_solid, this%sig(5, :), this%s13, &
+         this%buf_s)
+    call interface_evaluate(this%fluid_to_solid, this%sig(6, :), this%s23, &
+         this%buf_s)
 
     call this%solid%set_interface_stress(this%sig)
+
+  contains
+
+    !> s = 2 mu s, minus p on the diagonal.
+    subroutine stress_component(s, diagonal)
+      type(field_t), intent(inout) :: s
+      logical, intent(in) :: diagonal
+
+      call field_col2(s, this%mu, n)
+      call field_cmult(s, 2.0_rp, n)
+      if (diagonal) call field_sub2(s, this%p, n)
+    end subroutine stress_component
   end subroutine flex_transfer_stress
+
+  !> Values of a field at the points of an interface interpolation, on the
+  !! host.
+  !! @param interp The interpolation, with its points found.
+  !! @param values The values at the points.
+  !! @param f The field.
+  !! @param buf Buffer of the size of `values`, mapped to the device.
+  !! @note Device port: the interpolation runs on the device, the values
+  !! are then copied to the host, since the quasi-Newton method and the
+  !! interface load of the solid read them there. One device to host copy
+  !! per call (three per velocity transfer, six per stress transfer, in
+  !! every sub-iteration). Can stay on the device if those two are ported.
+  !! Needs profiling first.
+  subroutine interface_evaluate(interp, values, f, buf)
+    type(global_interpolation_t), intent(inout) :: interp
+    real(kind=rp), intent(out) :: values(:)
+    type(field_t), intent(inout) :: f
+    type(vector_t), intent(inout) :: buf
+
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       call interp%evaluate(buf%x, f%x, .false.)
+       ! Points that were sent to their owners come back on the host
+       if (interp%all_points_local .and. size(values) .gt. 0) then
+          call device_memcpy(buf%x, buf%x_d, size(values), DEVICE_TO_HOST, &
+               .true.)
+       end if
+       values = buf%x
+    else
+       call interp%evaluate(values, f%x, .true.)
+    end if
+  end subroutine interface_evaluate
 
   !> Trial velocity of the solid at the fluid interface nodes.
   subroutine flex_transfer_velocity(this)
     class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
 
-    call this%solid_to_fluid%evaluate(this%vs(:, 1), this%solid%vfx%x, .true.)
-    call this%solid_to_fluid%evaluate(this%vs(:, 2), this%solid%vfy%x, .true.)
-    call this%solid_to_fluid%evaluate(this%vs(:, 3), this%solid%vfz%x, .true.)
+    call interface_evaluate(this%solid_to_fluid, this%vs(:, 1), &
+         this%solid%vfx, this%buf_f)
+    call interface_evaluate(this%solid_to_fluid, this%vs(:, 2), &
+         this%solid%vfy, this%buf_f)
+    call interface_evaluate(this%solid_to_fluid, this%vs(:, 3), &
+         this%solid%vfz, this%buf_f)
   end subroutine flex_transfer_velocity
 
   !> Advance the fluid and the solid one time step.
@@ -1162,12 +1292,12 @@ contains
        call this%transfer_stress()
        if (this%am_length .gt. 0.0_rp) then
           ! Fluid velocity on the interface, which is the current iterate
-          call this%fluid_to_solid%evaluate(this%sig_k, this%u%x, .true.)
-          this%vf(1, :) = this%sig_k
-          call this%fluid_to_solid%evaluate(this%sig_k, this%v%x, .true.)
-          this%vf(2, :) = this%sig_k
-          call this%fluid_to_solid%evaluate(this%sig_k, this%w%x, .true.)
-          this%vf(3, :) = this%sig_k
+          call interface_evaluate(this%fluid_to_solid, this%vf(1, :), &
+               this%u, this%buf_s)
+          call interface_evaluate(this%fluid_to_solid, this%vf(2, :), &
+               this%v, this%buf_s)
+          call interface_evaluate(this%fluid_to_solid, this%vf(3, :), &
+               this%w, this%buf_s)
           call this%solid%set_interface_robin(this%rho%x(1, 1, 1, 1) * &
                this%am_length / real(time%dt, kind=rp), this%vf)
        end if
@@ -1302,19 +1432,23 @@ contains
     call this%solve_mesh_velocity()
 
     ! Mass matrix history on x^n, then the accepted x^{n+1}
-    call copy(this%c_Xh%dof%x%x, this%mesh_x_lag(1)%x, n)
-    call copy(this%c_Xh%dof%y%x, this%mesh_y_lag(1)%x, n)
-    call copy(this%c_Xh%dof%z%x, this%mesh_z_lag(1)%x, n)
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       call device_copy(this%c_Xh%dof%x%x_d, this%mesh_x_lag(1)%x_d, n)
+       call device_copy(this%c_Xh%dof%y%x_d, this%mesh_y_lag(1)%x_d, n)
+       call device_copy(this%c_Xh%dof%z%x_d, this%mesh_z_lag(1)%x_d, n)
+    else
+       call copy(this%c_Xh%dof%x%x, this%mesh_x_lag(1)%x, n)
+       call copy(this%c_Xh%dof%y%x, this%mesh_y_lag(1)%x, n)
+       call copy(this%c_Xh%dof%z%x, this%mesh_z_lag(1)%x, n)
+    end if
     call this%c_Xh%recompute_metrics()
     call this%c_Xh%update_B_history()
     call this%advance_mesh(time)
     call this%recompute_metrics()
-    call copy(this%mesh_x_lag(2)%x, this%mesh_x_lag(1)%x, n)
-    call copy(this%mesh_y_lag(2)%x, this%mesh_y_lag(1)%x, n)
-    call copy(this%mesh_z_lag(2)%x, this%mesh_z_lag(1)%x, n)
-    call copy(this%mesh_x_lag(1)%x, this%c_Xh%dof%x%x, n)
-    call copy(this%mesh_y_lag(1)%x, this%c_Xh%dof%y%x, n)
-    call copy(this%mesh_z_lag(1)%x, this%c_Xh%dof%z%x, n)
+    call field_copy(this%mesh_x_lag(2), this%mesh_x_lag(1), n)
+    call field_copy(this%mesh_y_lag(2), this%mesh_y_lag(1), n)
+    call field_copy(this%mesh_z_lag(2), this%mesh_z_lag(1), n)
+    call this%save_mesh(1)
 
     call this%solid%commit()
 
@@ -1384,7 +1518,8 @@ contains
     if (allocated(this%wgt)) deallocate(this%wgt)
     if (allocated(this%wgt_area)) deallocate(this%wgt_area)
     if (allocated(this%sig)) deallocate(this%sig)
-    if (allocated(this%sig_k)) deallocate(this%sig_k)
+    call this%buf_f%free()
+    call this%buf_s%free()
     call this%vg_x%free()
     call this%vg_y%free()
     call this%vg_z%free()

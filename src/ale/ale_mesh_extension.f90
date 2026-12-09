@@ -65,12 +65,17 @@ module ale_mesh_extension
   use vector_bc_projector, only : segregated_vector_bc_projector_t
   use projection, only : projection_t
   use ale_manager, only : ale_manager_t, compute_stiffness_ale
-  use field_math, only : field_rzero, field_add2
+  use field_math, only : field_rzero, field_add2, field_copy, field_cmult, &
+       field_add2s2
   use utils, only : neko_error
-  use math, only : glsc3, copy, add2
+  use math, only : glsc3, copy
   use comm, only : NEKO_COMM, MPI_REAL_PRECISION
   use mpi_f08, only : MPI_Allreduce, MPI_SUM, MPI_IN_PLACE
-  use neko_config, only : NEKO_BCKND_DEVICE
+  use neko_config, only : NEKO_BCKND_DEVICE, NEKO_BCKND_CUDA, NEKO_BCKND_HIP
+  use device, only : glb_cmd_queue
+  use device_math, only : device_masked_copy_0, device_glsc3, device_copy, &
+       device_cmult
+  use device_zero_dirichlet, only : device_zero_dirichlet_apply_scalar
   use profiler, only : profiler_start_region, profiler_end_region
   implicit none
   private
@@ -107,15 +112,16 @@ module ale_mesh_extension
      !! the projection made unnecessary has zero iterations.
      integer :: n_mon = 3
      type(ksp_monitor_t) :: last_mon(3)
-     !> Right-hand side (node, component) and correction (`elasticity`).
-     real(kind=rp), allocatable :: el_rhs(:, :)
+     !> Right-hand side and correction, one field per component
+     !! (`elasticity`).
+     type(field_t) :: el_rhs(3)
      type(field_t) :: el_corr(3)
      !> Space of previous corrections of all components together and the
-     !! operator applied to them, (node, component, vector), orthonormal in
-     !! the operator, and the part of the correction that lies in the space
+     !! operator applied to them, (component, vector), orthonormal in the
+     !! operator, and the part of the correction that lies in the space
      !! (`elasticity`).
-     real(kind=rp), allocatable :: proj_x(:, :, :), proj_b(:, :, :)
-     real(kind=rp), allocatable :: proj_xbar(:, :)
+     type(field_t), allocatable :: proj_x(:, :), proj_b(:, :)
+     type(field_t) :: proj_xbar(3)
      integer :: proj_m = 0
    contains
      procedure, pass(this) :: init => ale_mesh_extension_init
@@ -147,11 +153,12 @@ contains
     type(json_file), intent(inout) :: params
     type(json_file) :: solver_params, precon_params
     character(len=:), allocatable :: precon_type, equation, solver_type
-    integer :: i, n
+    integer :: i, j, n
 
-    if (NEKO_BCKND_DEVICE .eq. 1) then
-       call neko_error("ale_mesh_extension: only the CPU backend is " // &
-            "supported")
+    if (NEKO_BCKND_DEVICE .eq. 1 .and. NEKO_BCKND_CUDA .eq. 0 .and. &
+         NEKO_BCKND_HIP .eq. 0) then
+       call neko_error("ale_mesh_extension: the device backend must be " // &
+            "CUDA or HIP")
     end if
 
     call json_get_or_default(params, 'ale.extension.type', equation, &
@@ -210,13 +217,17 @@ contains
        call ax_helm_allocator(this%Ax, type_name = "full")
        call krylov_solver_allocator(this%ksp, 'coupled_cg')
        call this%ksp%init_from_json(n, solver_params)
-       allocate(this%el_rhs(n, 3))
+       allocate(this%proj_x(3, this%proj_size))
+       allocate(this%proj_b(3, this%proj_size))
        do i = 1, 3
+          call this%el_rhs(i)%init(this%coef%dof, 'ale_ext_rhs')
           call this%el_corr(i)%init(this%coef%dof, 'ale_ext_corr')
+          call this%proj_xbar(i)%init(this%coef%dof, 'ale_ext_xbar')
+          do j = 1, this%proj_size
+             call this%proj_x(i, j)%init(this%coef%dof, 'ale_ext_proj_x')
+             call this%proj_b(i, j)%init(this%coef%dof, 'ale_ext_proj_b')
+          end do
        end do
-       allocate(this%proj_x(n, 3, this%proj_size))
-       allocate(this%proj_b(n, 3, this%proj_size))
-       allocate(this%proj_xbar(n, 3))
        this%proj_m = 0
     end if
     call this%ksp%set_pc(this%pc)
@@ -228,7 +239,7 @@ contains
   !! operator.
   subroutine ale_mesh_extension_update_geometry(this)
     class(ale_mesh_extension_t), intent(inout) :: this
-    integer :: i, n, m_old
+    integer :: i, c, n, m_old
 
     n = this%coef%dof%size()
     call this%coef%recompute_metrics()
@@ -243,7 +254,12 @@ contains
        m_old = this%proj_m
        this%proj_m = 0
        do i = 1, m_old
-          this%proj_x(:, :, this%proj_m + 1) = this%proj_x(:, :, i)
+          if (i .ne. this%proj_m + 1) then
+             do c = 1, 3
+                call field_copy(this%proj_x(c, this%proj_m + 1), &
+                     this%proj_x(c, i), n)
+             end do
+          end if
           call this%elasticity_proj_orthonormalize()
        end do
     end if
@@ -259,24 +275,41 @@ contains
     type(field_t), intent(inout) :: wx, wy, wz
     type(field_t), intent(in) :: vgx, vgy, vgz
     type(ale_manager_t), intent(in) :: ale
-    integer :: i, k
+    integer :: i, k, n
 
     call profiler_start_region('ALE mesh extension')
 
     ! Lift: the previous solution with the new boundary values. Fixed nodes
     ! are set last, so a node shared with a fixed boundary does not move.
-    do i = 1, ale%bc_moving%msk(0)
-       k = ale%bc_moving%msk(i)
-       wx%x(k, 1, 1, 1) = vgx%x(k, 1, 1, 1)
-       wy%x(k, 1, 1, 1) = vgy%x(k, 1, 1, 1)
-       wz%x(k, 1, 1, 1) = vgz%x(k, 1, 1, 1)
-    end do
-    do i = 1, ale%bc_fixed%msk(0)
-       k = ale%bc_fixed%msk(i)
-       wx%x(k, 1, 1, 1) = 0.0_rp
-       wy%x(k, 1, 1, 1) = 0.0_rp
-       wz%x(k, 1, 1, 1) = 0.0_rp
-    end do
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       n = this%coef%dof%size()
+       associate (mov => ale%bc_moving, fix => ale%bc_fixed)
+         call device_masked_copy_0(wx%x_d, vgx%x_d, mov%msk_d, n, mov%msk(0))
+         call device_masked_copy_0(wy%x_d, vgy%x_d, mov%msk_d, n, mov%msk(0))
+         call device_masked_copy_0(wz%x_d, vgz%x_d, mov%msk_d, n, mov%msk(0))
+         if (fix%msk(0) .gt. 0) then
+            call device_zero_dirichlet_apply_scalar(fix%msk_d, wx%x_d, &
+                 size(fix%msk), glb_cmd_queue)
+            call device_zero_dirichlet_apply_scalar(fix%msk_d, wy%x_d, &
+                 size(fix%msk), glb_cmd_queue)
+            call device_zero_dirichlet_apply_scalar(fix%msk_d, wz%x_d, &
+                 size(fix%msk), glb_cmd_queue)
+         end if
+       end associate
+    else
+       do i = 1, ale%bc_moving%msk(0)
+          k = ale%bc_moving%msk(i)
+          wx%x(k, 1, 1, 1) = vgx%x(k, 1, 1, 1)
+          wy%x(k, 1, 1, 1) = vgy%x(k, 1, 1, 1)
+          wz%x(k, 1, 1, 1) = vgz%x(k, 1, 1, 1)
+       end do
+       do i = 1, ale%bc_fixed%msk(0)
+          k = ale%bc_fixed%msk(i)
+          wx%x(k, 1, 1, 1) = 0.0_rp
+          wy%x(k, 1, 1, 1) = 0.0_rp
+          wz%x(k, 1, 1, 1) = 0.0_rp
+       end do
+    end if
 
     if (this%equation .eq. ALE_EXT_LAPLACE) then
        call this%solve_laplace(wx, 1)
@@ -307,7 +340,7 @@ contains
     ! A corr = -A w_lift with zero correction on all boundaries
     call this%Ax%compute(this%rhs%x, w%x, this%coef, &
          this%coef%msh, this%coef%Xh)
-    this%rhs%x = -this%rhs%x
+    call field_cmult(this%rhs, -1.0_rp, n)
     call this%coef%gs_h%op(this%rhs, GS_OP_ADD)
     call this%bc_projector%x%apply(this%rhs%x, n)
 
@@ -316,8 +349,13 @@ contains
     ! the solver tolerance; a negligible rest is neither solved for nor
     ! added to the space, which keeps the space free of noise.
     call this%proj(comp)%project_on(this%rhs%x, this%coef, n)
-    rnorm = sqrt(glsc3(this%rhs%x, this%coef%mult, this%rhs%x, n) / &
-         this%coef%volume)
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       rnorm = sqrt(device_glsc3(this%rhs%x_d, this%coef%mult_d, &
+            this%rhs%x_d, n) / this%coef%volume)
+    else
+       rnorm = sqrt(glsc3(this%rhs%x, this%coef%mult, this%rhs%x, n) / &
+            this%coef%volume)
+    end if
 
     call field_rzero(this%corr)
     if (rnorm .gt. this%ksp%abs_tol) then
@@ -333,7 +371,11 @@ contains
        this%last_mon(comp)%res_start = rnorm
        this%last_mon(comp)%res_final = rnorm
        if (this%proj(comp)%m .gt. 0) then
-          call copy(this%corr%x, this%proj(comp)%xbar, n)
+          if (NEKO_BCKND_DEVICE .eq. 1) then
+             call device_copy(this%corr%x_d, this%proj(comp)%xbar_d, n)
+          else
+             call copy(this%corr%x, this%proj(comp)%xbar, n)
+          end if
        end if
     end if
     this%last_mon(comp)%name = mon_name(comp)
@@ -353,32 +395,36 @@ contains
     associate (r => this%el_rhs, x => this%el_corr, xbar => this%proj_xbar)
 
       ! A corr = -A w_lift with zero correction on all boundaries
-      call this%Ax%compute_vector(r(:, 1), r(:, 2), r(:, 3), wx%x, wy%x, &
+      call this%Ax%compute_vector(r(1)%x, r(2)%x, r(3)%x, wx%x, wy%x, &
            wz%x, this%coef, this%coef%msh, this%coef%Xh)
-      r = -r
       do c = 1, 3
-         call this%coef%gs_h%op(r(:, c), n, GS_OP_ADD)
+         call field_cmult(r(c), -1.0_rp, n)
+         call this%coef%gs_h%op(r(c), GS_OP_ADD)
       end do
-      call this%bc_projector%apply(r(:, 1), r(:, 2), r(:, 3), n)
+      call this%bc_projector%apply(r(1)%x, r(2)%x, r(3)%x, n)
 
       ! Remove the part of the correction that lies in the space of the
       ! previous corrections, as in the Laplace solve
-      xbar = 0.0_rp
+      do c = 1, 3
+         call field_rzero(xbar(c), n)
+      end do
       do i = 1, this%proj_m
-         alpha = this%dot(this%proj_x(:, :, i), r)
-         xbar = xbar + alpha * this%proj_x(:, :, i)
-         r = r - alpha * this%proj_b(:, :, i)
+         alpha = this%dot(this%proj_x(:, i), r)
+         do c = 1, 3
+            call field_add2s2(xbar(c), this%proj_x(c, i), alpha, n)
+            call field_add2s2(r(c), this%proj_b(c, i), -alpha, n)
+         end do
       end do
       rnorm = sqrt(this%dot(r, r) / this%coef%volume)
 
       if (rnorm .gt. this%ksp%abs_tol) then
-         mon = this%ksp%solve_coupled(this%Ax, x(1), x(2), x(3), r(:, 1), &
-              r(:, 2), r(:, 3), n, this%coef, this%bc_projector, &
+         mon = this%ksp%solve_coupled(this%Ax, x(1), x(2), x(3), r(1)%x, &
+              r(2)%x, r(3)%x, n, this%coef, this%bc_projector, &
               this%coef%gs_h)
          this%last_mon(1) = mon(1)
          if (this%proj_size .gt. 0) call this%elasticity_proj_add()
          do c = 1, 3
-            call add2(xbar(:, c), x(c)%x, n)
+            call field_add2(xbar(c), x(c), n)
          end do
       else
          this%last_mon(1)%iter = 0
@@ -387,24 +433,33 @@ contains
       end if
       this%last_mon(1)%name = 'Mesh'
 
-      call add2(wx%x, xbar(:, 1), n)
-      call add2(wy%x, xbar(:, 2), n)
-      call add2(wz%x, xbar(:, 3), n)
+      call field_add2(wx, xbar(1), n)
+      call field_add2(wy, xbar(2), n)
+      call field_add2(wz, xbar(3), n)
     end associate
   end subroutine ale_mesh_extension_solve_elasticity
 
   !> Inner product of two vector fields, each node counted once.
   function ale_mesh_extension_dot(this, a, b) result(res)
     class(ale_mesh_extension_t), intent(in) :: this
-    real(kind=rp), intent(in) :: a(:, :), b(:, :)
+    type(field_t), intent(in) :: a(3), b(3)
     real(kind=rp) :: res
     integer :: i, n, ierr
 
     n = this%coef%dof%size()
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       res = device_glsc3(a(1)%x_d, this%coef%mult_d, b(1)%x_d, n) + &
+            device_glsc3(a(2)%x_d, this%coef%mult_d, b(2)%x_d, n) + &
+            device_glsc3(a(3)%x_d, this%coef%mult_d, b(3)%x_d, n)
+       return
+    end if
+
     res = 0.0_rp
     do i = 1, n
        res = res + this%coef%mult(i, 1, 1, 1) * &
-            (a(i, 1) * b(i, 1) + a(i, 2) * b(i, 2) + a(i, 3) * b(i, 3))
+            (a(1)%x(i, 1, 1, 1) * b(1)%x(i, 1, 1, 1) + &
+            a(2)%x(i, 1, 1, 1) * b(2)%x(i, 1, 1, 1) + &
+            a(3)%x(i, 1, 1, 1) * b(3)%x(i, 1, 1, 1))
     end do
     call MPI_Allreduce(MPI_IN_PLACE, res, 1, MPI_REAL_PRECISION, MPI_SUM, &
          NEKO_COMM, ierr)
@@ -419,7 +474,7 @@ contains
     n = this%coef%dof%size()
     if (this%proj_m .eq. this%proj_size) this%proj_m = 0
     do c = 1, 3
-       call copy(this%proj_x(:, c, this%proj_m + 1), this%el_corr(c)%x, n)
+       call field_copy(this%proj_x(c, this%proj_m + 1), this%el_corr(c), n)
     end do
     call this%elasticity_proj_orthonormalize()
   end subroutine ale_mesh_extension_elasticity_proj_add
@@ -436,24 +491,33 @@ contains
     n = this%coef%dof%size()
     m = this%proj_m + 1
     associate (px => this%proj_x, pb => this%proj_b)
-      call this%Ax%compute_vector(pb(:, 1, m), pb(:, 2, m), pb(:, 3, m), &
-           px(:, 1, m), px(:, 2, m), px(:, 3, m), this%coef, &
+      call this%Ax%compute_vector(pb(1, m)%x, pb(2, m)%x, pb(3, m)%x, &
+           px(1, m)%x, px(2, m)%x, px(3, m)%x, this%coef, &
            this%coef%msh, this%coef%Xh)
       do c = 1, 3
-         call this%coef%gs_h%op(pb(:, c, m), n, GS_OP_ADD)
+         call this%coef%gs_h%op(pb(c, m), GS_OP_ADD)
       end do
-      call this%bc_projector%apply(pb(:, 1, m), pb(:, 2, m), pb(:, 3, m), n)
+      call this%bc_projector%apply(pb(1, m)%x, pb(2, m)%x, pb(3, m)%x, n)
 
-      s0 = this%dot(px(:, :, m), pb(:, :, m))
+      s0 = this%dot(px(:, m), pb(:, m))
       do j = 1, m - 1
-         alpha = this%dot(px(:, :, m), pb(:, :, j))
-         px(:, :, m) = px(:, :, m) - alpha * px(:, :, j)
-         pb(:, :, m) = pb(:, :, m) - alpha * pb(:, :, j)
+         alpha = this%dot(px(:, m), pb(:, j))
+         do c = 1, 3
+            call field_add2s2(px(c, m), px(c, j), -alpha, n)
+            call field_add2s2(pb(c, m), pb(c, j), -alpha, n)
+         end do
       end do
-      s = this%dot(px(:, :, m), pb(:, :, m))
+      s = this%dot(px(:, m), pb(:, m))
       if (s .gt. dep_tol * s0) then
-         px(:, :, m) = px(:, :, m) / sqrt(s)
-         pb(:, :, m) = pb(:, :, m) / sqrt(s)
+         do c = 1, 3
+            if (NEKO_BCKND_DEVICE .eq. 1) then
+               call device_cmult(px(c, m)%x_d, 1.0_rp / sqrt(s), n)
+               call device_cmult(pb(c, m)%x_d, 1.0_rp / sqrt(s), n)
+            else
+               px(c, m)%x = px(c, m)%x / sqrt(s)
+               pb(c, m)%x = pb(c, m)%x / sqrt(s)
+            end if
+         end do
          this%proj_m = m
       end if
     end associate
@@ -462,7 +526,7 @@ contains
   !> Destructor.
   subroutine ale_mesh_extension_free(this)
     class(ale_mesh_extension_t), intent(inout) :: this
-    integer :: i
+    integer :: i, j
 
     do i = 1, 3
        call this%proj(i)%free()
@@ -484,12 +548,20 @@ contains
     call this%corr%free()
     call this%coef%free()
     do i = 1, 3
+       call this%el_rhs(i)%free()
        call this%el_corr(i)%free()
+       call this%proj_xbar(i)%free()
     end do
-    if (allocated(this%el_rhs)) deallocate(this%el_rhs)
-    if (allocated(this%proj_x)) deallocate(this%proj_x)
-    if (allocated(this%proj_b)) deallocate(this%proj_b)
-    if (allocated(this%proj_xbar)) deallocate(this%proj_xbar)
+    if (allocated(this%proj_x)) then
+       do j = 1, size(this%proj_x, 2)
+          do i = 1, 3
+             call this%proj_x(i, j)%free()
+             call this%proj_b(i, j)%free()
+          end do
+       end do
+       deallocate(this%proj_x)
+       deallocate(this%proj_b)
+    end if
   end subroutine ale_mesh_extension_free
 
 end module ale_mesh_extension

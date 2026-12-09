@@ -339,6 +339,7 @@ neko_fortran_SOURCES = \
 	fsi/fsi_results.f90\
 	solid/solid_material.f90\
 	solid/solid_operators.f90\
+	solid/bcknd/device/solid_operators_device.F90\
 	solid/ax_solid.f90\
 	solid/solid.f90\
 	common/time_step_controller.f90\
@@ -591,6 +592,7 @@ libneko_la_SOURCES += \
 	math/bcknd/device/hip/ax_helm_svv_factorized.hip\
 	math/bcknd/device/hip/ax_helm_svv_factorized_full.hip\
 	math/bcknd/device/hip/ax_helm_full.hip\
+	solid/bcknd/device/hip/solid.hip\
 	krylov/bcknd/device/hip/bicgstab_aux.hip\
 	krylov/bcknd/device/hip/pc_jacobi.hip\
 	krylov/bcknd/device/hip/pipecg_aux.hip\
@@ -669,6 +671,7 @@ libneko_la_SOURCES += \
 	math/bcknd/device/cuda/ax_helm_svv_factorized.cu\
 	math/bcknd/device/cuda/ax_helm_svv_factorized_full.cu\
 	math/bcknd/device/cuda/ax_helm_full.cu\
+	solid/bcknd/device/cuda/solid.cu\
 	krylov/bcknd/device/cuda/bicgstab_aux.cu\
 	krylov/bcknd/device/cuda/pc_jacobi.cu\
 	krylov/bcknd/device/cuda/pipecg_aux.cu\
@@ -1180,6 +1183,7 @@ EXTRA_DIST = \
 	math/bcknd/device/cuda/ax_helm_svv_factorized_kernel.h\
 	math/bcknd/device/cuda/ax_helm_svv_factorized_full_kernel.h\
 	math/bcknd/device/cuda/ax_helm_full_kernel.h\
+	solid/bcknd/device/cuda/solid_kernel.h\
 	math/bcknd/device/cuda/dmma_kernel.h\
 	math/bcknd/device/cuda/dmma_tma_kernel.h\
 	math/bcknd/device/cuda/elem_block.h\
@@ -1246,6 +1250,7 @@ EXTRA_DIST = \
 	math/bcknd/device/hip/ax_helm_svv_factorized_kernel.h\
 	math/bcknd/device/hip/ax_helm_svv_factorized_full_kernel.h\
 	math/bcknd/device/hip/ax_helm_full_kernel.h\
+	solid/bcknd/device/hip/solid_kernel.h\
 	math/bcknd/device/hip/mfma_kernel.h\
 	math/bcknd/device/hip/elem_block.h\
 	math/bcknd/device/hip/wave.h\
