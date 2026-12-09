@@ -1126,9 +1126,10 @@ contains
        ! Reuse the fluid's advection EXT-k coefficients.
        ec = this%ext_bdf%advection_coeffs%x
     else
-       ! Fixed order, capped by the warmup ramp; coefficients for current dt.
+       ! Fixed order, capped by the warmup ramp; coefficients for the
+       ! dt history, as for the fluid's EXT coefficients.
        eff_order = max(1, min(this%predictor_order, this%ext_bdf%nadv))
-       dt_loc = time%dt
+       dt_loc = real(time%dtlag, kind=rp)
        call this%ext_bdf%ext%compute_coeffs(ec, dt_loc, eff_order)
     end if
 

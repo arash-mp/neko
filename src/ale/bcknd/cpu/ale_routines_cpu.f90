@@ -360,9 +360,10 @@ contains
     real(kind=rp) :: ab_coeffs(4), dt_history(10)
 
     call rzero(ab_coeffs, 4)
-    dt_history(1) = real(time%dt, kind=rp)
-    dt_history(2) = real(time%dtlag(1), kind=rp)
-    dt_history(3) = real(time%dtlag(2), kind=rp)
+    ! dtlag(1) => dt of this step, dtlag(2:3) => previous steps
+    dt_history(1) = real(time%dtlag(1), kind=rp)
+    dt_history(2) = real(time%dtlag(2), kind=rp)
+    dt_history(3) = real(time%dtlag(3), kind=rp)
     call ab_scheme_obj%compute_coeffs(ab_coeffs, dt_history, nadv)
 
     n = c_Xh%dof%size()
