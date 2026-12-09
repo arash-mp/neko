@@ -34,6 +34,8 @@
 module case
   use num_types, only : rp, sp, dp
   use fluid_scheme_base, only: fluid_scheme_base_t, fluid_scheme_factory
+  use fluid_pnpn_fsi_flexible, only : fluid_pnpn_fsi_flex_t
+  use solid, only : solid_t
   use fluid_output, only : fluid_output_t
   use chkp_output, only : chkp_output_t
   use mesh_field, only : mesh_fld_t
@@ -78,6 +80,9 @@ module case
      type(user_t) :: user
      class(fluid_scheme_base_t), allocatable :: fluid
      type(scalars_t), allocatable :: scalars
+     !> Elastic solid on its own mesh (case.solid), coupled to the fluid by
+     !! the fluid scheme pnpn_fsi_flexible.
+     type(solid_t), allocatable :: solid
    contains
      procedure, private, pass(this) :: case_init_from_file
      procedure, private, pass(this) :: case_init_from_json
@@ -156,6 +161,7 @@ contains
     integer :: output_dir_len
     integer :: precision, layout
     type(json_file) :: fluid_params, scalar_params, numerics_params
+    type(json_file) :: solid_params
     type(json_file) :: json_subdict
     integer :: n_scalars, i
     logical :: tmp_feature
@@ -326,6 +332,28 @@ contains
        end if
     end if
 
+
+    !
+    ! Setup solid, with the polynomial order of the fluid
+    !
+    if (this%params%valid_path('case.solid')) then
+       call json_get(this%params, 'case.solid', solid_params)
+       allocate(this%solid)
+       call this%solid%init(solid_params, lx)
+    end if
+    select type (fsi => this%fluid)
+    type is (fluid_pnpn_fsi_flex_t)
+       if (.not. allocated(this%solid)) then
+          call neko_error('pnpn_fsi_flexible needs a solid, case.solid ' // &
+               'is missing')
+       end if
+       call fsi%set_solid(this%solid)
+    class default
+       if (allocated(this%solid)) then
+          call neko_error('case.solid needs the fluid scheme ' // &
+               'pnpn_fsi_flexible')
+       end if
+    end select
 
     !
     ! Setup scratch registry
@@ -563,6 +591,11 @@ contains
     if (allocated(this%scalars)) then
        call this%scalars%free()
        deallocate(this%scalars)
+    end if
+
+    if (allocated(this%solid)) then
+       call this%solid%free()
+       deallocate(this%solid)
     end if
 
     call this%msh%free()

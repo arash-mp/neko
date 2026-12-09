@@ -72,8 +72,8 @@ module fluid_pnpn_fsi_flexible
   private
 
   type, public, extends(fluid_pnpn_t) :: fluid_pnpn_fsi_flex_t
-     !> The elastic solid, on its own mesh.
-     type(solid_t) :: solid
+     !> The elastic solid of the case, on its own mesh. Set by set_solid.
+     type(solid_t), pointer :: solid => null()
      !> Extension of the interface velocity to the mesh velocity.
      type(ale_mesh_extension_t) :: extension
 
@@ -175,9 +175,9 @@ module fluid_pnpn_fsi_flexible
      logical :: iterate_explicit
      !> Time derivative part of the right-hand side, from the old steps.
      type(field_t) :: fx_bdf, fy_bdf, fz_bdf
-     !> Write the solid fields every this many steps, 0 for never.
-     integer :: solid_output_every
-     integer :: solid_output_count = 0
+     !> Names of the quasi-Newton method and of the time series file, for
+     !! the log of the settings.
+     character(len=:), allocatable :: method_name, results_name
      !> Time series of the step results, one row per time step.
      type(file_t) :: results_file
      type(vector_t) :: results_row
@@ -202,6 +202,7 @@ module fluid_pnpn_fsi_flexible
      procedure, pass(this) :: step => fluid_flex_step
      procedure, pass(this) :: free => fluid_flex_free
      procedure, pass(this) :: restart => fluid_flex_restart
+     procedure, pass(this) :: set_solid => fluid_flex_set_solid
      procedure, pass(this) :: iqn_qr => flex_iqn_qr
      procedure, pass(this) :: mvj_apply => flex_mvj_apply
      procedure, pass(this) :: mvj_end_step => flex_mvj_end_step
@@ -226,15 +227,12 @@ module fluid_pnpn_fsi_flexible
 contains
 
   !> Write the settings of the coupling to the log.
-  !! @param method Name of the quasi-Newton method.
-  !! @param fname Name of the time series file.
-  subroutine flex_log_settings(this, method, fname)
+  subroutine flex_log_settings(this)
     class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
-    character(len=*), intent(in) :: method, fname
     character(len=LOG_SIZE) :: log_buf
 
     call neko_log%section('Sub-iteration')
-    write(log_buf, '(A,A)') 'Method          : ', method
+    write(log_buf, '(A,A)') 'Method          : ', this%method_name
     call neko_log%message(log_buf)
     write(log_buf, '(A,I0,A,I0)') 'Iterations      : min: ', &
          this%min_subiter, '   max: ', this%max_subiter
@@ -290,19 +288,20 @@ contains
        write(log_buf, '(A)') 'Mesh extension                  : laplace'
     end if
     call neko_log%message(log_buf)
-    if (this%solid_output_every .gt. 0) then
-       write(log_buf, '(A,A,A,I0,A)') 'Output          : ', fname, &
-            '   solid fld every ', this%solid_output_every, ' steps'
+    if (this%solid%output_every .gt. 0) then
+       write(log_buf, '(A,A,A,I0,A)') 'Output          : ', &
+            this%results_name, '   solid fld every ', &
+            this%solid%output_every, ' steps'
     else
-       write(log_buf, '(A,A,A)') 'Output          : ', fname, &
+       write(log_buf, '(A,A,A)') 'Output          : ', this%results_name, &
             '   solid fld: off'
     end if
     call neko_log%message(log_buf)
     call neko_log%end_section()
   end subroutine flex_log_settings
 
-  !> Initialise the fluid, the solid, the mesh extension and the interface
-  !! transfer.
+  !> Initialise the fluid, the mesh extension and the sub-iteration. The
+  !! coupling to the solid is set up by set_solid.
   subroutine fluid_flex_init(this, msh, lx, params, numerics_params, user, &
        chkp, output_boundary)
     class(fluid_pnpn_fsi_flex_t), target, intent(inout) :: this
@@ -313,8 +312,7 @@ contains
     type(user_t), target, intent(in) :: user
     type(chkp_t), target, intent(inout) :: chkp
     logical, intent(in) :: output_boundary
-    type(json_file) :: solid_params
-    real(kind=rp), allocatable :: x(:), y(:), z(:), area(:)
+    real(kind=rp), allocatable :: area(:)
     integer :: i, k, n, n_f, idx(4)
     character(len=LOG_SIZE) :: log_buf
     character(len=:), allocatable :: fname, method
@@ -387,8 +385,14 @@ contains
     call json_get_or_default(params, &
          'fsi.subiteration.iterate_explicit_terms', &
          this%iterate_explicit, .false.)
-    call json_get_or_default(params, 'fsi.solid_output_every', &
-         this%solid_output_every, 0)
+    if (params%valid_path('fsi.solid')) then
+       call neko_error('case.fluid.fsi.solid no longer exists: the solid ' // &
+            'is set in case.solid')
+    end if
+    if (params%valid_path('fsi.solid_output_every')) then
+       call neko_error('case.fluid.fsi.solid_output_every no longer ' // &
+            'exists: set case.solid.output_every')
+    end if
 
     ! Time series file. The name as given, with the csv suffix added if it
     ! is missing.
@@ -414,13 +418,6 @@ contains
             "requires pressure_solver.projection_reorthogonalize_basis")
     end if
 
-    ! The solid, with the polynomial order of the fluid
-    call json_get(params, 'fsi.solid', solid_params)
-    call this%solid%init(solid_params, lx)
-    if (this%solid%n_if .eq. 0 .and. pe_rank .eq. 0) then
-       call neko_log%message("Note: no solid interface nodes on rank 0")
-    end if
-
     ! Mesh extension, with the mesh stiffness of the undeformed fluid mesh
     call this%extension%init(this%ale, this%gs_Xh, params)
 
@@ -431,19 +428,10 @@ contains
     n = this%dm_Xh%size()
     n_f = this%ale%bc_moving%msk(0)
 
-    ! Solid velocity at the fluid interface nodes
-    allocate(x(n_f), y(n_f), z(n_f))
     allocate(this%wgt(n_f))
     do i = 1, n_f
-       k = this%ale%bc_moving%msk(i)
-       x(i) = this%dm_Xh%x%x(k, 1, 1, 1)
-       y(i) = this%dm_Xh%y%x(k, 1, 1, 1)
-       z(i) = this%dm_Xh%z%x(k, 1, 1, 1)
-       this%wgt(i) = this%c_Xh%mult(k, 1, 1, 1)
+       this%wgt(i) = this%c_Xh%mult(this%ale%bc_moving%msk(i), 1, 1, 1)
     end do
-    call this%solid_to_fluid%init(this%solid%dm)
-    call this%solid_to_fluid%find_points(x, y, z, n_f)
-    deallocate(x, y, z)
 
     ! Surface weights for the interface residual: each node of an interface
     ! facet carries its share of the facet area (reference mesh). A node
@@ -465,11 +453,6 @@ contains
     deallocate(area)
     this%if_area = glsum(this%wgt_area, n_f)
 
-    ! Fluid stress at the solid interface facet nodes
-    call this%fluid_to_solid%init(this%dm_Xh)
-    call this%fluid_to_solid%find_points(this%solid%if_x, this%solid%if_y, &
-         this%solid%if_z, this%solid%n_if)
-
     allocate(this%r(n_f, 3), this%r_prev(n_f, 3), this%vs(n_f, 3))
     allocate(this%vs_prev(n_f, 3), this%dvg(n_f, 3))
     allocate(this%vs_hist(n_f, 3, 3))
@@ -485,8 +468,6 @@ contains
     allocate(this%iqn_q(n_f, 3, this%max_subiter * (this%iqn_reuse + 1)))
     allocate(this%iqn_step_cols(this%iqn_reuse + 1))
     this%iqn_step_cols = 0
-    allocate(this%sig(6, this%solid%n_if), this%sig_k(this%solid%n_if))
-    allocate(this%vf(3, this%solid%n_if))
     this%r = 0.0_rp
     this%r_prev = 0.0_rp
     this%vs = 0.0_rp
@@ -526,11 +507,56 @@ contains
        call copy(this%mesh_z_lag(i)%x, this%c_Xh%dof%z%x, n)
     end do
 
-    call this%chkp_register()
-
-    call this%log_settings(method, fname)
+    this%method_name = method
+    this%results_name = fname
     call neko_log%end_section()
   end subroutine fluid_flex_init
+
+  !> Couple the scheme to the solid of the case: the interface transfer in
+  !! both directions and the checkpoint of the coupled state.
+  !! @param solid The solid, already initialised, with the polynomial order
+  !! of the fluid.
+  subroutine fluid_flex_set_solid(this, solid)
+    class(fluid_pnpn_fsi_flex_t), target, intent(inout) :: this
+    type(solid_t), target, intent(inout) :: solid
+    real(kind=rp), allocatable :: x(:), y(:), z(:)
+    integer :: i, k, n_f
+
+    call neko_log%section("Flexible fluid-structure interaction")
+    if (solid%Xh%lx .ne. this%Xh%lx) then
+       call neko_error("pnpn_fsi_flexible: fluid and solid need the same " // &
+            "polynomial order")
+    end if
+    this%solid => solid
+    if (this%solid%n_if .eq. 0 .and. pe_rank .eq. 0) then
+       call neko_log%message("Note: no solid interface nodes on rank 0")
+    end if
+
+    ! Solid velocity at the fluid interface nodes
+    n_f = this%ale%bc_moving%msk(0)
+    allocate(x(n_f), y(n_f), z(n_f))
+    do i = 1, n_f
+       k = this%ale%bc_moving%msk(i)
+       x(i) = this%dm_Xh%x%x(k, 1, 1, 1)
+       y(i) = this%dm_Xh%y%x(k, 1, 1, 1)
+       z(i) = this%dm_Xh%z%x(k, 1, 1, 1)
+    end do
+    call this%solid_to_fluid%init(this%solid%dm)
+    call this%solid_to_fluid%find_points(x, y, z, n_f)
+    deallocate(x, y, z)
+
+    ! Fluid stress at the solid interface facet nodes
+    call this%fluid_to_solid%init(this%dm_Xh)
+    call this%fluid_to_solid%find_points(this%solid%if_x, this%solid%if_y, &
+         this%solid%if_z, this%solid%n_if)
+    allocate(this%sig(6, this%solid%n_if), this%sig_k(this%solid%n_if))
+    allocate(this%vf(3, this%solid%n_if))
+
+    call this%chkp_register()
+
+    call this%log_settings()
+    call neko_log%end_section()
+  end subroutine fluid_flex_set_solid
 
   !> Register the state of the coupling for checkpointing, next to what
   !! the fluid scheme and the ALE manager register (fluid fields and their
@@ -578,7 +604,7 @@ contains
 
     r = this%iqn_reuse + 1
     maxcol = this%max_subiter * r
-    this%chkp_state(1) = real(this%solid_output_count, kind=rp)
+    this%chkp_state(1) = real(this%solid%output_count, kind=rp)
     this%chkp_state(2) = real(this%n_hist, kind=rp)
     this%chkp_state(3:5) = this%dt_hist
     this%chkp_state(6) = real(this%iqn_nsteps, kind=rp)
@@ -620,7 +646,7 @@ contains
 
     r = this%iqn_reuse + 1
     maxcol = this%max_subiter * r
-    this%solid_output_count = nint(this%chkp_state(1))
+    this%solid%output_count = nint(this%chkp_state(1))
     this%n_hist = nint(this%chkp_state(2))
     this%dt_hist = this%chkp_state(3:5)
     this%iqn_nsteps = nint(this%chkp_state(6))
@@ -1328,13 +1354,7 @@ contains
     this%results_row%x(7) = real(MPI_Wtime() - t0, kind=rp)
     call this%results_file%write(this%results_row, time%t)
 
-    if (this%solid_output_every .gt. 0) then
-       if (mod(time%tstep, this%solid_output_every) .eq. 0) then
-          call this%solid%write_fields('solid.fld', &
-               real(time%t, kind=rp), this%solid_output_count)
-          this%solid_output_count = this%solid_output_count + 1
-       end if
-    end if
+    call this%solid%output(real(time%t, kind=rp), time%tstep)
 
     call this%chkp_pack()
   end subroutine fluid_flex_step
@@ -1347,7 +1367,7 @@ contains
     call this%solid_to_fluid%free()
     call this%fluid_to_solid%free()
     call this%extension%free()
-    call this%solid%free()
+    nullify(this%solid)
     call this%results_row%free()
     if (allocated(this%r)) deallocate(this%r)
     if (allocated(this%r_prev)) deallocate(this%r_prev)

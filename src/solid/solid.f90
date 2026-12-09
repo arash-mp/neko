@@ -189,6 +189,11 @@ module solid
      !> Number of load increments of a static solve.
      integer :: load_steps = 1
 
+     !> Write the fields every this many steps (0 for never), and the
+     !! number of outputs written so far.
+     integer :: output_every = 0
+     integer :: output_count = 0
+
      !> Monitored point: owner rank and linear index of the nearest node.
      logical :: has_monitor = .false.
      integer :: monitor_rank = -1
@@ -209,6 +214,7 @@ module solid
           solid_set_interface_robin
      procedure, pass(this) :: monitor_value => solid_monitor_value
      procedure, pass(this) :: write_fields => solid_write_fields
+     procedure, pass(this) :: output => solid_output
      procedure, pass(this), private :: newton => solid_newton
      procedure, pass(this), private :: residual => solid_residual
      procedure, pass(this), private :: pc_build => solid_pc_build
@@ -401,6 +407,10 @@ contains
     if (params%valid_path('monitor_point')) then
        call json_get(params, 'monitor_point', vec, expected_size = 3)
        call this%setup_monitor(vec)
+    end if
+    call json_get_or_default(params, 'output_every', this%output_every, 0)
+    if (this%output_every .lt. 0) then
+       call neko_error("solid: 'output_every' must not be negative")
     end if
 
     ! Settings
@@ -1286,6 +1296,19 @@ contains
     call out_file%free()
     call list%free()
   end subroutine solid_write_fields
+
+  !> Write the fields to solid.fld if step `tstep` is an output step
+  !! (`output_every`).
+  subroutine solid_output(this, t, tstep)
+    class(solid_t), intent(inout), target :: this
+    real(kind=rp), intent(in) :: t
+    integer, intent(in) :: tstep
+
+    if (this%output_every .eq. 0) return
+    if (mod(tstep, this%output_every) .ne. 0) return
+    call this%write_fields('solid.fld', t, this%output_count)
+    this%output_count = this%output_count + 1
+  end subroutine solid_output
 
   !> Destructor.
   subroutine solid_free(this)
