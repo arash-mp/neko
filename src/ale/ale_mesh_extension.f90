@@ -32,11 +32,24 @@
 !
 !
 !> Extension of an interface velocity field to the mesh velocity.
-!! @details Solves, for one velocity component at a time,
-!! \f$ -\nabla_0 \cdot (k \nabla_0 w) = 0 \f$ on the reference mesh with
-!! w given on the moving boundary and w = 0 on the fixed boundaries. k is
-!! the mesh stiffness of the ALE manager. The operator lives on a frozen
-!! copy of the coefficients, so it never changes during the simulation.
+!! @details Two equations are available, both on the current mesh with w
+!! given on the moving boundary and w = 0 on the fixed boundaries:
+!!
+!! - `laplace`: one equation per velocity component,
+!!   \f$ -\nabla \cdot (k \nabla w_i) = 0 \f$.
+!! - `elasticity`: the three components together,
+!!   \f$ -\nabla \cdot [ k (\nabla w + \nabla w^T) ] = 0 \f$, i.e.
+!!   linear elasticity with Poisson ratio zero. A rigid rotation has no
+!!   stress, so the mesh next to a rotating part of the boundary can rotate
+!!   with it. The operator is the full-stress Helmholtz operator of Neko
+!!   and the solver is the coupled conjugate gradient method.
+!!
+!! k is the mesh stiffness of the ALE manager, computed once on the
+!! undeformed mesh and carried by the nodes. The derivatives are taken on
+!! the mesh the time step starts from: `update_geometry` copies that
+!! geometry into the coefficients of the extension, which then stay fixed
+!! until the next call, so the extension is linear in the boundary
+!! velocity during the sub-iterations of a step.
 !! CPU only.
 module ale_mesh_extension
   use num_types, only : rp
@@ -46,43 +59,79 @@ module ale_mesh_extension
   use coefs, only : coef_t
   use gather_scatter, only : gs_t, GS_OP_ADD
   use ax_product, only : ax_t, ax_helm_allocator
-  use krylov, only : ksp_t, ksp_monitor_t, krylov_solver_factory
+  use krylov, only : ksp_t, ksp_monitor_t, krylov_solver_factory, &
+       krylov_solver_allocator
   use precon, only : pc_t, precon_factory
-  use scalar_bc_projector, only : scalar_bc_projector_t
+  use vector_bc_projector, only : segregated_vector_bc_projector_t
   use projection, only : projection_t
   use ale_manager, only : ale_manager_t, compute_stiffness_ale
   use field_math, only : field_rzero, field_add2
   use utils, only : neko_error
-  use math, only : glsc3, copy
+  use math, only : glsc3, copy, add2
+  use comm, only : NEKO_COMM, MPI_REAL_PRECISION
+  use mpi_f08, only : MPI_Allreduce, MPI_SUM, MPI_IN_PLACE
   use neko_config, only : NEKO_BCKND_DEVICE
   use profiler, only : profiler_start_region, profiler_end_region
   implicit none
   private
 
+  !> The equations of the extension.
+  integer, parameter, public :: ALE_EXT_LAPLACE = 1, ALE_EXT_ELASTICITY = 2
+
   type, public :: ale_mesh_extension_t
-     !> Coefficients of the reference configuration, with h1 = stiffness.
-     type(coef_t) :: coef_ref
+     !> ALE_EXT_LAPLACE or ALE_EXT_ELASTICITY.
+     integer :: equation = ALE_EXT_LAPLACE
+     !> Coefficients of the mesh at the last `update_geometry`, with
+     !! h1 = stiffness.
+     type(coef_t) :: coef
+     !> The Helmholtz operator for `laplace`, the full-stress Helmholtz
+     !! operator for `elasticity`.
      class(ax_t), allocatable :: Ax
+     !> The solver, the coupled one for `elasticity`.
      class(ksp_t), allocatable :: ksp
+     !> Preconditioner of \f$ -\nabla_0 \cdot (k \nabla_0) \f$. The
+     !! elasticity solve applies it to each component.
      class(pc_t), allocatable :: pc
      !> Projector that zeroes the moving and the fixed boundary nodes.
-     type(scalar_bc_projector_t) :: bc_projector
+     type(segregated_vector_bc_projector_t) :: bc_projector
+     !> Right-hand side and correction of one component (`laplace`).
      type(field_t) :: rhs, corr
-     !> Spaces of previous corrections, one per velocity component. The
-     !! operator is frozen, so a basis stays orthonormal and is never
-     !! recomputed.
+     !> Spaces of previous corrections, one per velocity component
+     !! (`laplace`). `update_geometry` makes each basis orthonormal in the
+     !! new operator.
      type(projection_t) :: proj(3)
      !> Size of each projection space, 0 for no projection.
      integer :: proj_size
-     !> Krylov iterations of the last solve.
-     integer :: last_iter = 0
-     !> Result of the last solve of each component, for the log. A solve
-     !! that the projection made unnecessary has zero iterations.
+     !> Number of solves of one extension, and their results for the log:
+     !! one per component for `laplace`, one for `elasticity`. A solve that
+     !! the projection made unnecessary has zero iterations.
+     integer :: n_mon = 3
      type(ksp_monitor_t) :: last_mon(3)
+     !> Right-hand side (node, component) and correction (`elasticity`).
+     real(kind=rp), allocatable :: el_rhs(:, :)
+     type(field_t) :: el_corr(3)
+     !> Space of previous corrections of all components together and the
+     !! operator applied to them, (node, component, vector), orthonormal in
+     !! the operator, and the part of the correction that lies in the space
+     !! (`elasticity`).
+     real(kind=rp), allocatable :: proj_x(:, :, :), proj_b(:, :, :)
+     real(kind=rp), allocatable :: proj_xbar(:, :)
+     integer :: proj_m = 0
    contains
      procedure, pass(this) :: init => ale_mesh_extension_init
+     procedure, pass(this) :: update_geometry => &
+          ale_mesh_extension_update_geometry
      procedure, pass(this) :: solve => ale_mesh_extension_solve
      procedure, pass(this) :: free => ale_mesh_extension_free
+     procedure, pass(this), private :: solve_laplace => &
+          ale_mesh_extension_solve_laplace
+     procedure, pass(this), private :: solve_elasticity => &
+          ale_mesh_extension_solve_elasticity
+     procedure, pass(this), private :: elasticity_proj_add => &
+          ale_mesh_extension_elasticity_proj_add
+     procedure, pass(this), private :: elasticity_proj_orthonormalize => &
+          ale_mesh_extension_elasticity_proj_orthonormalize
+     procedure, pass(this), private :: dot => ale_mesh_extension_dot
   end type ale_mesh_extension_t
 
 contains
@@ -97,105 +146,189 @@ contains
     type(gs_t), intent(inout), target :: gs_h
     type(json_file), intent(inout) :: params
     type(json_file) :: solver_params, precon_params
-    character(len=:), allocatable :: precon_type
-    integer :: i
+    character(len=:), allocatable :: precon_type, equation, solver_type
+    integer :: i, n
 
     if (NEKO_BCKND_DEVICE .eq. 1) then
        call neko_error("ale_mesh_extension: only the CPU backend is " // &
             "supported")
     end if
 
-    ! Frozen copy of the geometry, with the mesh stiffness in h1
-    call this%coef_ref%init(gs_h)
-    call compute_stiffness_ale(this%coef_ref, ale%config)
+    call json_get_or_default(params, 'ale.extension.type', equation, &
+         'laplace')
+    select case (trim(equation))
+    case ('laplace')
+       this%equation = ALE_EXT_LAPLACE
+       this%n_mon = 3
+    case ('elasticity')
+       this%equation = ALE_EXT_ELASTICITY
+       this%n_mon = 1
+    case default
+       call neko_error("ale_mesh_extension: ale.extension.type must be " // &
+            "laplace or elasticity, got " // trim(equation))
+    end select
 
+    ! Own copy of the geometry, with the mesh stiffness of the undeformed
+    ! mesh in h1
+    call this%coef%init(gs_h)
+    call compute_stiffness_ale(this%coef, ale%config)
+    n = this%coef%dof%size()
+
+    call this%bc_projector%init(this%coef)
     call this%bc_projector%mark_bc(ale%bc_fixed)
     call this%bc_projector%mark_bc(ale%bc_moving)
+    call this%bc_projector%finalize(.true.)
 
     call json_get(params, 'ale.solver', solver_params)
+    call json_get(params, 'ale.solver.type', solver_type)
     call json_get(params, 'ale.solver.preconditioner.type', precon_type)
     call json_get(params, 'ale.solver.preconditioner', precon_params)
-
-    call ax_helm_allocator(this%Ax, type_name = "standard")
-    call krylov_solver_factory(this%ksp, this%coef_ref%dof%size(), &
-         solver_params)
-    call precon_factory(this%pc, precon_type, this%coef_ref, ale%bc_list, &
+    call precon_factory(this%pc, precon_type, this%coef, ale%bc_list, &
          precon_params)
-    call this%ksp%set_pc(this%pc)
-
     call json_get(params, 'ale.solver.projection_space_size', &
          this%proj_size)
     if (this%proj_size .lt. 0) then
        call neko_error("ale_mesh_extension: " // &
             "ale.solver.projection_space_size must not be negative")
     end if
-    do i = 1, 3
-       call this%proj(i)%init(this%coef_ref%dof%size(), this%proj_size)
-    end do
 
-    call this%rhs%init(this%coef_ref%dof, 'ale_ext_rhs')
-    call this%corr%init(this%coef_ref%dof, 'ale_ext_corr')
+    if (this%equation .eq. ALE_EXT_LAPLACE) then
+       call ax_helm_allocator(this%Ax, type_name = "standard")
+       call krylov_solver_factory(this%ksp, n, solver_params)
+       do i = 1, 3
+          call this%proj(i)%init(n, this%proj_size)
+       end do
+       call this%rhs%init(this%coef%dof, 'ale_ext_rhs')
+       call this%corr%init(this%coef%dof, 'ale_ext_corr')
+    else
+       ! The coupled form of the solver in `ale.solver`, which the ALE
+       ! manager uses for its own scalar solves
+       if (trim(solver_type) .ne. 'cg') then
+          call neko_error("ale_mesh_extension: the elasticity extension " // &
+               "needs ale.solver.type cg, got " // trim(solver_type))
+       end if
+       call ax_helm_allocator(this%Ax, type_name = "full")
+       call krylov_solver_allocator(this%ksp, 'coupled_cg')
+       call this%ksp%init_from_json(n, solver_params)
+       allocate(this%el_rhs(n, 3))
+       do i = 1, 3
+          call this%el_corr(i)%init(this%coef%dof, 'ale_ext_corr')
+       end do
+       allocate(this%proj_x(n, 3, this%proj_size))
+       allocate(this%proj_b(n, 3, this%proj_size))
+       allocate(this%proj_xbar(n, 3))
+       this%proj_m = 0
+    end if
+    call this%ksp%set_pc(this%pc)
   end subroutine ale_mesh_extension_init
 
-  !> Extend one component of the interface velocity into the domain.
-  !! @param w Mesh velocity component. On entry the previous solution, used
-  !! as the starting point; on exit the new extension.
-  !! @param vg Interface velocity component, read on the moving boundary.
-  !! @param ale The ALE manager, for the boundary masks.
-  !! @param comp Index of the component, 1 to 3, selects the projection space.
-  subroutine ale_mesh_extension_solve(this, w, vg, ale, comp)
+  !> Take the geometry of the operator from the current mesh coordinates.
+  !! Call it at the start of a time step, before the mesh is moved. The
+  !! preconditioner and the spaces of previous corrections follow the new
+  !! operator.
+  subroutine ale_mesh_extension_update_geometry(this)
     class(ale_mesh_extension_t), intent(inout) :: this
-    type(field_t), intent(inout) :: w
-    type(field_t), intent(in) :: vg
+    integer :: i, n, m_old
+
+    n = this%coef%dof%size()
+    call this%coef%recompute_metrics()
+    call this%pc%update()
+
+    if (this%equation .eq. ALE_EXT_LAPLACE) then
+       do i = 1, 3
+          call this%proj(i)%reortho_basis(this%Ax, this%coef, &
+               this%coef%gs_h, this%bc_projector%x, n)
+       end do
+    else
+       m_old = this%proj_m
+       this%proj_m = 0
+       do i = 1, m_old
+          this%proj_x(:, :, this%proj_m + 1) = this%proj_x(:, :, i)
+          call this%elasticity_proj_orthonormalize()
+       end do
+    end if
+  end subroutine ale_mesh_extension_update_geometry
+
+  !> Extend the interface velocity into the domain.
+  !! @param wx, wy, wz Mesh velocity. On entry the previous solution, used
+  !! as the starting point; on exit the new extension.
+  !! @param vgx, vgy, vgz Interface velocity, read on the moving boundary.
+  !! @param ale The ALE manager, for the boundary masks.
+  subroutine ale_mesh_extension_solve(this, wx, wy, wz, vgx, vgy, vgz, ale)
+    class(ale_mesh_extension_t), intent(inout) :: this
+    type(field_t), intent(inout) :: wx, wy, wz
+    type(field_t), intent(in) :: vgx, vgy, vgz
     type(ale_manager_t), intent(in) :: ale
-    integer, intent(in) :: comp
-    type(ksp_monitor_t) :: mon(1)
-    character(len=6), parameter :: mon_name(3) = &
-         ['Mesh-X', 'Mesh-Y', 'Mesh-Z']
-    integer :: i, k, n
-    real(kind=rp) :: rnorm
+    integer :: i, k
 
     call profiler_start_region('ALE mesh extension')
-    n = this%coef_ref%dof%size()
 
     ! Lift: the previous solution with the new boundary values. Fixed nodes
     ! are set last, so a node shared with a fixed boundary does not move.
     do i = 1, ale%bc_moving%msk(0)
        k = ale%bc_moving%msk(i)
-       w%x(k, 1, 1, 1) = vg%x(k, 1, 1, 1)
+       wx%x(k, 1, 1, 1) = vgx%x(k, 1, 1, 1)
+       wy%x(k, 1, 1, 1) = vgy%x(k, 1, 1, 1)
+       wz%x(k, 1, 1, 1) = vgz%x(k, 1, 1, 1)
     end do
     do i = 1, ale%bc_fixed%msk(0)
        k = ale%bc_fixed%msk(i)
-       w%x(k, 1, 1, 1) = 0.0_rp
+       wx%x(k, 1, 1, 1) = 0.0_rp
+       wy%x(k, 1, 1, 1) = 0.0_rp
+       wz%x(k, 1, 1, 1) = 0.0_rp
     end do
 
+    if (this%equation .eq. ALE_EXT_LAPLACE) then
+       call this%solve_laplace(wx, 1)
+       call this%solve_laplace(wy, 2)
+       call this%solve_laplace(wz, 3)
+    else
+       call this%solve_elasticity(wx, wy, wz)
+    end if
+
+    call profiler_end_region('ALE mesh extension')
+  end subroutine ale_mesh_extension_solve
+
+  !> Laplace correction of one lifted component.
+  !! @param w The lifted mesh velocity component, corrected on exit.
+  !! @param comp Index of the component, 1 to 3, selects the projection space.
+  subroutine ale_mesh_extension_solve_laplace(this, w, comp)
+    class(ale_mesh_extension_t), intent(inout) :: this
+    type(field_t), intent(inout) :: w
+    integer, intent(in) :: comp
+    type(ksp_monitor_t) :: mon(1)
+    character(len=6), parameter :: mon_name(3) = &
+         ['Mesh-X', 'Mesh-Y', 'Mesh-Z']
+    integer :: n
+    real(kind=rp) :: rnorm
+
+    n = this%coef%dof%size()
+
     ! A corr = -A w_lift with zero correction on all boundaries
-    call this%Ax%compute(this%rhs%x, w%x, this%coef_ref, &
-         this%coef_ref%msh, this%coef_ref%Xh)
+    call this%Ax%compute(this%rhs%x, w%x, this%coef, &
+         this%coef%msh, this%coef%Xh)
     this%rhs%x = -this%rhs%x
-    call this%coef_ref%gs_h%op(this%rhs, GS_OP_ADD)
-    call this%bc_projector%apply(this%rhs%x, n)
+    call this%coef%gs_h%op(this%rhs, GS_OP_ADD)
+    call this%bc_projector%x%apply(this%rhs%x, n)
 
     ! Remove the part of the correction that lies in the space of the
     ! previous corrections. What is left is solved for only if it is above
     ! the solver tolerance; a negligible rest is neither solved for nor
     ! added to the space, which keeps the space free of noise.
-    call this%proj(comp)%project_on(this%rhs%x, this%coef_ref, n)
-    rnorm = sqrt(glsc3(this%rhs%x, this%coef_ref%mult, this%rhs%x, n) / &
-         this%coef_ref%volume)
+    call this%proj(comp)%project_on(this%rhs%x, this%coef, n)
+    rnorm = sqrt(glsc3(this%rhs%x, this%coef%mult, this%rhs%x, n) / &
+         this%coef%volume)
 
     call field_rzero(this%corr)
     if (rnorm .gt. this%ksp%abs_tol) then
        mon(1) = this%ksp%solve(this%Ax, this%corr, this%rhs%x, n, &
-            this%coef_ref, this%bc_projector, this%coef_ref%gs_h)
-       this%last_iter = mon(1)%iter
+            this%coef, this%bc_projector%x, this%coef%gs_h)
        this%last_mon(comp) = mon(1)
        if (this%proj_size .gt. 0) then
           call this%proj(comp)%project_back(this%corr%x, this%Ax, &
-               this%coef_ref, this%bc_projector, this%coef_ref%gs_h, n)
+               this%coef, this%bc_projector%x, this%coef%gs_h, n)
        end if
     else
-       this%last_iter = 0
        this%last_mon(comp)%iter = 0
        this%last_mon(comp)%res_start = rnorm
        this%last_mon(comp)%res_final = rnorm
@@ -205,9 +338,126 @@ contains
     end if
     this%last_mon(comp)%name = mon_name(comp)
     call field_add2(w, this%corr, n)
+  end subroutine ale_mesh_extension_solve_laplace
 
-    call profiler_end_region('ALE mesh extension')
-  end subroutine ale_mesh_extension_solve
+  !> Elasticity correction of the lifted mesh velocity.
+  !! @param wx, wy, wz The lifted mesh velocity, corrected on exit.
+  subroutine ale_mesh_extension_solve_elasticity(this, wx, wy, wz)
+    class(ale_mesh_extension_t), intent(inout) :: this
+    type(field_t), intent(inout) :: wx, wy, wz
+    type(ksp_monitor_t) :: mon(3)
+    real(kind=rp) :: alpha, rnorm
+    integer :: i, c, n
+
+    n = this%coef%dof%size()
+    associate (r => this%el_rhs, x => this%el_corr, xbar => this%proj_xbar)
+
+      ! A corr = -A w_lift with zero correction on all boundaries
+      call this%Ax%compute_vector(r(:, 1), r(:, 2), r(:, 3), wx%x, wy%x, &
+           wz%x, this%coef, this%coef%msh, this%coef%Xh)
+      r = -r
+      do c = 1, 3
+         call this%coef%gs_h%op(r(:, c), n, GS_OP_ADD)
+      end do
+      call this%bc_projector%apply(r(:, 1), r(:, 2), r(:, 3), n)
+
+      ! Remove the part of the correction that lies in the space of the
+      ! previous corrections, as in the Laplace solve
+      xbar = 0.0_rp
+      do i = 1, this%proj_m
+         alpha = this%dot(this%proj_x(:, :, i), r)
+         xbar = xbar + alpha * this%proj_x(:, :, i)
+         r = r - alpha * this%proj_b(:, :, i)
+      end do
+      rnorm = sqrt(this%dot(r, r) / this%coef%volume)
+
+      if (rnorm .gt. this%ksp%abs_tol) then
+         mon = this%ksp%solve_coupled(this%Ax, x(1), x(2), x(3), r(:, 1), &
+              r(:, 2), r(:, 3), n, this%coef, this%bc_projector, &
+              this%coef%gs_h)
+         this%last_mon(1) = mon(1)
+         if (this%proj_size .gt. 0) call this%elasticity_proj_add()
+         do c = 1, 3
+            call add2(xbar(:, c), x(c)%x, n)
+         end do
+      else
+         this%last_mon(1)%iter = 0
+         this%last_mon(1)%res_start = rnorm
+         this%last_mon(1)%res_final = rnorm
+      end if
+      this%last_mon(1)%name = 'Mesh'
+
+      call add2(wx%x, xbar(:, 1), n)
+      call add2(wy%x, xbar(:, 2), n)
+      call add2(wz%x, xbar(:, 3), n)
+    end associate
+  end subroutine ale_mesh_extension_solve_elasticity
+
+  !> Inner product of two vector fields, each node counted once.
+  function ale_mesh_extension_dot(this, a, b) result(res)
+    class(ale_mesh_extension_t), intent(in) :: this
+    real(kind=rp), intent(in) :: a(:, :), b(:, :)
+    real(kind=rp) :: res
+    integer :: i, n, ierr
+
+    n = this%coef%dof%size()
+    res = 0.0_rp
+    do i = 1, n
+       res = res + this%coef%mult(i, 1, 1, 1) * &
+            (a(i, 1) * b(i, 1) + a(i, 2) * b(i, 2) + a(i, 3) * b(i, 3))
+    end do
+    call MPI_Allreduce(MPI_IN_PLACE, res, 1, MPI_REAL_PRECISION, MPI_SUM, &
+         NEKO_COMM, ierr)
+  end function ale_mesh_extension_dot
+
+  !> Add the correction in el_corr to the space of previous corrections. A
+  !! full space is emptied first.
+  subroutine ale_mesh_extension_elasticity_proj_add(this)
+    class(ale_mesh_extension_t), intent(inout) :: this
+    integer :: c, n
+
+    n = this%coef%dof%size()
+    if (this%proj_m .eq. this%proj_size) this%proj_m = 0
+    do c = 1, 3
+       call copy(this%proj_x(:, c, this%proj_m + 1), this%el_corr(c)%x, n)
+    end do
+    call this%elasticity_proj_orthonormalize()
+  end subroutine ale_mesh_extension_elasticity_proj_add
+
+  !> Make the vector in slot proj_m + 1 of the space orthonormal, in the
+  !! operator, to the proj_m vectors before it and count it in. A vector
+  !! that depends on them is left out.
+  subroutine ale_mesh_extension_elasticity_proj_orthonormalize(this)
+    class(ale_mesh_extension_t), intent(inout) :: this
+    real(kind=rp), parameter :: dep_tol = 1.0e-10_rp
+    real(kind=rp) :: alpha, s, s0
+    integer :: j, m, c, n
+
+    n = this%coef%dof%size()
+    m = this%proj_m + 1
+    associate (px => this%proj_x, pb => this%proj_b)
+      call this%Ax%compute_vector(pb(:, 1, m), pb(:, 2, m), pb(:, 3, m), &
+           px(:, 1, m), px(:, 2, m), px(:, 3, m), this%coef, &
+           this%coef%msh, this%coef%Xh)
+      do c = 1, 3
+         call this%coef%gs_h%op(pb(:, c, m), n, GS_OP_ADD)
+      end do
+      call this%bc_projector%apply(pb(:, 1, m), pb(:, 2, m), pb(:, 3, m), n)
+
+      s0 = this%dot(px(:, :, m), pb(:, :, m))
+      do j = 1, m - 1
+         alpha = this%dot(px(:, :, m), pb(:, :, j))
+         px(:, :, m) = px(:, :, m) - alpha * px(:, :, j)
+         pb(:, :, m) = pb(:, :, m) - alpha * pb(:, :, j)
+      end do
+      s = this%dot(px(:, :, m), pb(:, :, m))
+      if (s .gt. dep_tol * s0) then
+         px(:, :, m) = px(:, :, m) / sqrt(s)
+         pb(:, :, m) = pb(:, :, m) / sqrt(s)
+         this%proj_m = m
+      end if
+    end associate
+  end subroutine ale_mesh_extension_elasticity_proj_orthonormalize
 
   !> Destructor.
   subroutine ale_mesh_extension_free(this)
@@ -232,7 +482,14 @@ contains
     call this%bc_projector%free()
     call this%rhs%free()
     call this%corr%free()
-    call this%coef_ref%free()
+    call this%coef%free()
+    do i = 1, 3
+       call this%el_corr(i)%free()
+    end do
+    if (allocated(this%el_rhs)) deallocate(this%el_rhs)
+    if (allocated(this%proj_x)) deallocate(this%proj_x)
+    if (allocated(this%proj_b)) deallocate(this%proj_b)
+    if (allocated(this%proj_xbar)) deallocate(this%proj_xbar)
   end subroutine ale_mesh_extension_free
 
 end module ale_mesh_extension

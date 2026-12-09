@@ -43,7 +43,7 @@
 module fluid_pnpn_fsi_flexible
   use fluid_pnpn, only : fluid_pnpn_t
   use solid, only : solid_t
-  use ale_mesh_extension, only : ale_mesh_extension_t
+  use ale_mesh_extension, only : ale_mesh_extension_t, ALE_EXT_ELASTICITY
   use ale_routines_cpu, only : update_ale_mesh_bdf_cpu
   use global_interpolation, only : global_interpolation_t
   use field, only : field_t
@@ -271,6 +271,12 @@ contains
             'Newmark / Crank-Nicolson'
     end if
     call neko_log%message(log_buf)
+    if (this%extension%equation .eq. ALE_EXT_ELASTICITY) then
+       write(log_buf, '(A)') 'Mesh extension                  : elasticity'
+    else
+       write(log_buf, '(A)') 'Mesh extension                  : laplace'
+    end if
+    call neko_log%message(log_buf)
     if (this%solid_output_every .gt. 0) then
        write(log_buf, '(A,A,A,I0,A)') 'Output          : ', fname, &
             '   solid fld every ', this%solid_output_every, ' steps'
@@ -392,7 +398,7 @@ contains
        call neko_log%message("Note: no solid interface nodes on rank 0")
     end if
 
-    ! Mesh extension on the undeformed fluid mesh
+    ! Mesh extension, with the mesh stiffness of the undeformed fluid mesh
     call this%extension%init(this%ale, this%gs_Xh, params)
 
     ! Crank-Nicolson mesh for the Newmark solid; the other solid schemes
@@ -817,9 +823,8 @@ contains
   subroutine flex_solve_mesh_velocity(this)
     class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
 
-    call this%extension%solve(this%ale%wm_x, this%vg_x, this%ale, 1)
-    call this%extension%solve(this%ale%wm_y, this%vg_y, this%ale, 2)
-    call this%extension%solve(this%ale%wm_z, this%vg_z, this%ale, 3)
+    call this%extension%solve(this%ale%wm_x, this%ale%wm_y, this%ale%wm_z, &
+         this%vg_x, this%vg_y, this%vg_z, this%ale)
   end subroutine flex_solve_mesh_velocity
 
   !> Right-hand side of the fluid with the current iterate.
@@ -942,6 +947,9 @@ contains
     ! wm^n for the Crank-Nicolson reposition
     call this%ale%snapshot_mesh_velocity()
 
+    ! The mesh extension of this step is solved on x^n
+    call this%extension%update_geometry()
+
     ! Time derivative part of the right-hand side alone, as assemble_rhs
     ! adds it
     if (this%iterate_explicit) then
@@ -1062,7 +1070,7 @@ contains
        end if
        t_fluid = t_fluid + MPI_Wtime() - t1
        ! The mesh solves of this pass, below the table of the fluid solves
-       do i = 1, 3
+       do i = 1, this%extension%n_mon
           call this%extension%last_mon(i)%print_result(time%tstep)
        end do
 
