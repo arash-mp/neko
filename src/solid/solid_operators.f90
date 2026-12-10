@@ -42,7 +42,8 @@ module solid_operators
   implicit none
   private
 
-  public :: solid_internal_force, solid_tangent_apply
+  public :: solid_internal_force, solid_tangent_apply, solid_cheby_start, &
+       solid_cheby_step
 
 contains
 
@@ -484,5 +485,54 @@ contains
       end do
     end associate
   end subroutine element_weak_divergence
+
+  !> First step of a Chebyshev smoother on the three components at once,
+  !! \f$ d = b D^{-1} r \f$ and \f$ z = z + d \f$.
+  subroutine solid_cheby_start(z1, z2, z3, d1, d2, d3, r1, r2, r3, &
+       dinv1, dinv2, dinv3, b, n)
+    integer, intent(in) :: n
+    real(kind=rp), dimension(n), intent(inout) :: z1, z2, z3
+    real(kind=rp), dimension(n), intent(inout) :: d1, d2, d3
+    real(kind=rp), dimension(n), intent(in) :: r1, r2, r3
+    real(kind=rp), dimension(n), intent(in) :: dinv1, dinv2, dinv3
+    real(kind=rp), intent(in) :: b
+    integer :: i
+
+    do i = 1, n
+       d1(i) = b * dinv1(i) * r1(i)
+       d2(i) = b * dinv2(i) * r2(i)
+       d3(i) = b * dinv3(i) * r3(i)
+       z1(i) = z1(i) + d1(i)
+       z2(i) = z2(i) + d2(i)
+       z3(i) = z3(i) + d3(i)
+    end do
+  end subroutine solid_cheby_start
+
+  !> Step of a Chebyshev smoother on the three components at once,
+  !! \f$ r = r - w \f$, \f$ d = a d + b D^{-1} r \f$ and
+  !! \f$ z = z + d \f$.
+  subroutine solid_cheby_step(z1, z2, z3, d1, d2, d3, r1, r2, r3, &
+       w1, w2, w3, dinv1, dinv2, dinv3, a, b, n)
+    integer, intent(in) :: n
+    real(kind=rp), dimension(n), intent(inout) :: z1, z2, z3
+    real(kind=rp), dimension(n), intent(inout) :: d1, d2, d3
+    real(kind=rp), dimension(n), intent(inout) :: r1, r2, r3
+    real(kind=rp), dimension(n), intent(in) :: w1, w2, w3
+    real(kind=rp), dimension(n), intent(in) :: dinv1, dinv2, dinv3
+    real(kind=rp), intent(in) :: a, b
+    integer :: i
+
+    do i = 1, n
+       r1(i) = r1(i) - w1(i)
+       r2(i) = r2(i) - w2(i)
+       r3(i) = r3(i) - w3(i)
+       d1(i) = a * d1(i) + b * dinv1(i) * r1(i)
+       d2(i) = a * d2(i) + b * dinv2(i) * r2(i)
+       d3(i) = a * d3(i) + b * dinv3(i) * r3(i)
+       z1(i) = z1(i) + d1(i)
+       z2(i) = z2(i) + d2(i)
+       z3(i) = z3(i) + d3(i)
+    end do
+  end subroutine solid_cheby_step
 
 end module solid_operators

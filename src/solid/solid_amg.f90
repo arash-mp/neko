@@ -1006,9 +1006,8 @@ contains
     call this%tangent%compute_vector(this%au(1)%x, this%au(2)%x, &
          this%au(3)%x, this%u(1)%x, this%u(2)%x, this%u(3)%x, this%coef, &
          this%msh, this%Xh)
-    do c = 1, 3
-       call this%gs%op(this%au(c), GS_OP_ADD)
-    end do
+    call this%gs%op(this%au(1)%x, this%au(2)%x, this%au(3)%x, &
+         this%n, GS_OP_ADD)
     call this%bc_projector%apply(this%au(1)%x, this%au(2)%x, this%au(3)%x, &
          this%n)
 

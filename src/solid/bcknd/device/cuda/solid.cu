@@ -149,4 +149,48 @@ extern "C" {
 #undef CASE
   }
 
+  /**
+   * Fortran wrapper for the first step of the Chebyshev smoother of the solid
+   */
+  void cuda_solid_cheby_start(void *z1, void *z2, void *z3,
+                               void *d1, void *d2, void *d3,
+                               void *r1, void *r2, void *r3,
+                               void *dinv1, void *dinv2, void *dinv3,
+                               real *b, int *n) {
+
+    const dim3 nthrds(1024, 1, 1);
+    const dim3 nblcks(((*n) + 1024 - 1) / 1024, 1, 1);
+
+    solid_cheby_start_kernel<real>
+      <<<nblcks, nthrds, 0, (cudaStream_t) glb_cmd_queue>>>
+      ((real *) z1, (real *) z2, (real *) z3,
+       (real *) d1, (real *) d2, (real *) d3,
+       (real *) r1, (real *) r2, (real *) r3,
+       (real *) dinv1, (real *) dinv2, (real *) dinv3, *b, *n);
+    CUDA_CHECK(cudaGetLastError());
+  }
+
+  /**
+   * Fortran wrapper for a step of the Chebyshev smoother of the solid
+   */
+  void cuda_solid_cheby_step(void *z1, void *z2, void *z3,
+                              void *d1, void *d2, void *d3,
+                              void *r1, void *r2, void *r3,
+                              void *w1, void *w2, void *w3,
+                              void *dinv1, void *dinv2, void *dinv3,
+                              real *a, real *b, int *n) {
+
+    const dim3 nthrds(1024, 1, 1);
+    const dim3 nblcks(((*n) + 1024 - 1) / 1024, 1, 1);
+
+    solid_cheby_step_kernel<real>
+      <<<nblcks, nthrds, 0, (cudaStream_t) glb_cmd_queue>>>
+      ((real *) z1, (real *) z2, (real *) z3,
+       (real *) d1, (real *) d2, (real *) d3,
+       (real *) r1, (real *) r2, (real *) r3,
+       (real *) w1, (real *) w2, (real *) w3,
+       (real *) dinv1, (real *) dinv2, (real *) dinv3, *a, *b, *n);
+    CUDA_CHECK(cudaGetLastError());
+  }
+
 }

@@ -426,4 +426,86 @@ __global__ void __launch_bounds__(LX*LX,3)
   }
 }
 
+/**
+ * Device kernel for the first step of the Chebyshev smoother of the solid,
+ * d = b D^-1 r and z = z + d, on the three components.
+ */
+template< typename T >
+__global__ void solid_cheby_start_kernel(T * __restrict__ z1,
+                                         T * __restrict__ z2,
+                                         T * __restrict__ z3,
+                                         T * __restrict__ d1,
+                                         T * __restrict__ d2,
+                                         T * __restrict__ d3,
+                                         const T * __restrict__ r1,
+                                         const T * __restrict__ r2,
+                                         const T * __restrict__ r3,
+                                         const T * __restrict__ dinv1,
+                                         const T * __restrict__ dinv2,
+                                         const T * __restrict__ dinv3,
+                                         const T b,
+                                         const int n) {
+
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int str = blockDim.x * gridDim.x;
+
+  for (int i = idx; i < n; i += str) {
+    const T e1 = b * dinv1[i] * r1[i];
+    const T e2 = b * dinv2[i] * r2[i];
+    const T e3 = b * dinv3[i] * r3[i];
+    d1[i] = e1;
+    d2[i] = e2;
+    d3[i] = e3;
+    z1[i] += e1;
+    z2[i] += e2;
+    z3[i] += e3;
+  }
+}
+
+/**
+ * Device kernel for a step of the Chebyshev smoother of the solid,
+ * r = r - w, d = a d + b D^-1 r and z = z + d, on the three components.
+ */
+template< typename T >
+__global__ void solid_cheby_step_kernel(T * __restrict__ z1,
+                                        T * __restrict__ z2,
+                                        T * __restrict__ z3,
+                                        T * __restrict__ d1,
+                                        T * __restrict__ d2,
+                                        T * __restrict__ d3,
+                                        T * __restrict__ r1,
+                                        T * __restrict__ r2,
+                                        T * __restrict__ r3,
+                                        const T * __restrict__ w1,
+                                        const T * __restrict__ w2,
+                                        const T * __restrict__ w3,
+                                        const T * __restrict__ dinv1,
+                                        const T * __restrict__ dinv2,
+                                        const T * __restrict__ dinv3,
+                                        const T a,
+                                        const T b,
+                                        const int n) {
+
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int str = blockDim.x * gridDim.x;
+
+  for (int i = idx; i < n; i += str) {
+    const T s1 = r1[i] - w1[i];
+    const T s2 = r2[i] - w2[i];
+    const T s3 = r3[i] - w3[i];
+    const T e1 = a * d1[i] + b * dinv1[i] * s1;
+    const T e2 = a * d2[i] + b * dinv2[i] * s2;
+    const T e3 = a * d3[i] + b * dinv3[i] * s3;
+    r1[i] = s1;
+    r2[i] = s2;
+    r3[i] = s3;
+    d1[i] = e1;
+    d2[i] = e2;
+    d3[i] = e3;
+    z1[i] += e1;
+    z2[i] += e2;
+    z3[i] += e3;
+  }
+}
+
 #endif // __SOLID_SOLID_KERNEL_H__

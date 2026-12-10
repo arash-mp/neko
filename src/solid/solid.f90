@@ -906,9 +906,7 @@ contains
        end do
     end if
 
-    do c = 1, 3
-       call this%gs%op(this%r(c), GS_OP_ADD)
-    end do
+    call this%gs%op(this%r(1)%x, this%r(2)%x, this%r(3)%x, n, GS_OP_ADD)
     call this%bc_projector%apply(this%r(1)%x, this%r(2)%x, this%r(3)%x, n)
   end subroutine solid_residual
 
@@ -1006,9 +1004,7 @@ contains
 
          call this%tangent%compute_vector(w(1)%x, w(2)%x, w(3)%x, &
               p(1)%x, p(2)%x, p(3)%x, this%coef, this%msh, this%Xh)
-         do c = 1, 3
-            call this%gs%op(w(c), GS_OP_ADD)
-         end do
+         call this%gs%op(w(1)%x, w(2)%x, w(3)%x, n, GS_OP_ADD)
          call this%bc_projector%apply(w(1)%x, w(2)%x, w(3)%x, n)
 
          pap = this%proj_dot(p, w)

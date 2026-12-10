@@ -44,7 +44,8 @@ module solid_operators_device
   implicit none
   private
 
-  public :: device_solid_internal_force, device_solid_tangent_apply
+  public :: device_solid_internal_force, device_solid_tangent_apply, &
+       device_solid_cheby_start, device_solid_cheby_step
 
 #ifdef HAVE_HIP
   interface
@@ -78,6 +79,32 @@ module solid_operators_device
        real(c_rp) :: lambda, mu
      end subroutine hip_solid_tangent_apply
   end interface
+  interface
+     subroutine hip_solid_cheby_start(z1_d, z2_d, z3_d, d1_d, d2_d, d3_d, &
+          r1_d, r2_d, r3_d, dinv1_d, dinv2_d, dinv3_d, b, n) &
+          bind(c, name = 'hip_solid_cheby_start')
+       use, intrinsic :: iso_c_binding, only : c_ptr, c_int
+       import c_rp
+       type(c_ptr), value :: z1_d, z2_d, z3_d, d1_d, d2_d, d3_d
+       type(c_ptr), value :: r1_d, r2_d, r3_d, dinv1_d, dinv2_d, dinv3_d
+       real(c_rp) :: b
+       integer(c_int) :: n
+     end subroutine hip_solid_cheby_start
+  end interface
+
+  interface
+     subroutine hip_solid_cheby_step(z1_d, z2_d, z3_d, d1_d, d2_d, d3_d, &
+          r1_d, r2_d, r3_d, w1_d, w2_d, w3_d, dinv1_d, dinv2_d, dinv3_d, &
+          a, b, n) bind(c, name = 'hip_solid_cheby_step')
+       use, intrinsic :: iso_c_binding, only : c_ptr, c_int
+       import c_rp
+       type(c_ptr), value :: z1_d, z2_d, z3_d, d1_d, d2_d, d3_d
+       type(c_ptr), value :: r1_d, r2_d, r3_d, w1_d, w2_d, w3_d
+       type(c_ptr), value :: dinv1_d, dinv2_d, dinv3_d
+       real(c_rp) :: a, b
+       integer(c_int) :: n
+     end subroutine hip_solid_cheby_step
+  end interface
 #elif HAVE_CUDA
   interface
      subroutine cuda_solid_internal_force(fu_d, fv_d, fw_d, h_d, u_d, v_d, w_d, &
@@ -109,6 +136,33 @@ module solid_operators_device
        integer(c_int) :: law, nelv, lx
        real(c_rp) :: lambda, mu
      end subroutine cuda_solid_tangent_apply
+  end interface
+
+  interface
+     subroutine cuda_solid_cheby_start(z1_d, z2_d, z3_d, d1_d, d2_d, d3_d, &
+          r1_d, r2_d, r3_d, dinv1_d, dinv2_d, dinv3_d, b, n) &
+          bind(c, name = 'cuda_solid_cheby_start')
+       use, intrinsic :: iso_c_binding, only : c_ptr, c_int
+       import c_rp
+       type(c_ptr), value :: z1_d, z2_d, z3_d, d1_d, d2_d, d3_d
+       type(c_ptr), value :: r1_d, r2_d, r3_d, dinv1_d, dinv2_d, dinv3_d
+       real(c_rp) :: b
+       integer(c_int) :: n
+     end subroutine cuda_solid_cheby_start
+  end interface
+
+  interface
+     subroutine cuda_solid_cheby_step(z1_d, z2_d, z3_d, d1_d, d2_d, d3_d, &
+          r1_d, r2_d, r3_d, w1_d, w2_d, w3_d, dinv1_d, dinv2_d, dinv3_d, &
+          a, b, n) bind(c, name = 'cuda_solid_cheby_step')
+       use, intrinsic :: iso_c_binding, only : c_ptr, c_int
+       import c_rp
+       type(c_ptr), value :: z1_d, z2_d, z3_d, d1_d, d2_d, d3_d
+       type(c_ptr), value :: r1_d, r2_d, r3_d, w1_d, w2_d, w3_d
+       type(c_ptr), value :: dinv1_d, dinv2_d, dinv3_d
+       real(c_rp) :: a, b
+       integer(c_int) :: n
+     end subroutine cuda_solid_cheby_step
   end interface
 #endif
 
@@ -182,5 +236,53 @@ contains
     call neko_error('solid: the device backend must be CUDA or HIP')
 #endif
   end subroutine device_solid_tangent_apply
+
+  !> First step of a Chebyshev smoother on the three components at once,
+  !! \f$ d = b D^{-1} r \f$ and \f$ z = z + d \f$.
+  subroutine device_solid_cheby_start(z1_d, z2_d, z3_d, d1_d, d2_d, d3_d, &
+       r1_d, r2_d, r3_d, dinv1_d, dinv2_d, dinv3_d, b, n)
+    type(c_ptr), intent(in) :: z1_d, z2_d, z3_d, d1_d, d2_d, d3_d
+    type(c_ptr), intent(in) :: r1_d, r2_d, r3_d, dinv1_d, dinv2_d, dinv3_d
+    real(kind=rp), intent(in) :: b
+    integer, intent(in) :: n
+
+    if (n .eq. 0) return
+
+#ifdef HAVE_HIP
+    call hip_solid_cheby_start(z1_d, z2_d, z3_d, d1_d, d2_d, d3_d, &
+         r1_d, r2_d, r3_d, dinv1_d, dinv2_d, dinv3_d, b, n)
+#elif HAVE_CUDA
+    call cuda_solid_cheby_start(z1_d, z2_d, z3_d, d1_d, d2_d, d3_d, &
+         r1_d, r2_d, r3_d, dinv1_d, dinv2_d, dinv3_d, b, n)
+#else
+    call neko_error('solid: the device backend must be CUDA or HIP')
+#endif
+  end subroutine device_solid_cheby_start
+
+  !> Step of a Chebyshev smoother on the three components at once,
+  !! \f$ r = r - w \f$, \f$ d = a d + b D^{-1} r \f$ and
+  !! \f$ z = z + d \f$.
+  subroutine device_solid_cheby_step(z1_d, z2_d, z3_d, d1_d, d2_d, d3_d, &
+       r1_d, r2_d, r3_d, w1_d, w2_d, w3_d, dinv1_d, dinv2_d, dinv3_d, a, b, n)
+    type(c_ptr), intent(in) :: z1_d, z2_d, z3_d, d1_d, d2_d, d3_d
+    type(c_ptr), intent(in) :: r1_d, r2_d, r3_d, w1_d, w2_d, w3_d
+    type(c_ptr), intent(in) :: dinv1_d, dinv2_d, dinv3_d
+    real(kind=rp), intent(in) :: a, b
+    integer, intent(in) :: n
+
+    if (n .eq. 0) return
+
+#ifdef HAVE_HIP
+    call hip_solid_cheby_step(z1_d, z2_d, z3_d, d1_d, d2_d, d3_d, &
+         r1_d, r2_d, r3_d, w1_d, w2_d, w3_d, dinv1_d, dinv2_d, dinv3_d, &
+         a, b, n)
+#elif HAVE_CUDA
+    call cuda_solid_cheby_step(z1_d, z2_d, z3_d, d1_d, d2_d, d3_d, &
+         r1_d, r2_d, r3_d, w1_d, w2_d, w3_d, dinv1_d, dinv2_d, dinv3_d, &
+         a, b, n)
+#else
+    call neko_error('solid: the device backend must be CUDA or HIP')
+#endif
+  end subroutine device_solid_cheby_step
 
 end module solid_operators_device

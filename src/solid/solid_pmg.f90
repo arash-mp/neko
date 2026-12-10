@@ -78,8 +78,10 @@ module solid_pmg
   use, intrinsic :: iso_c_binding, only : c_ptr, c_null_ptr, c_associated, &
        c_loc, c_sizeof, c_size_t
   use solid_material, only : solid_material_t
-  use solid_operators, only : solid_internal_force
-  use solid_operators_device, only : device_solid_internal_force
+  use solid_operators, only : solid_internal_force, solid_cheby_start, &
+       solid_cheby_step
+  use solid_operators_device, only : device_solid_internal_force, &
+       device_solid_cheby_start, device_solid_cheby_step
   use ax_solid, only : ax_solid_t
   use solid_amg, only : solid_amg_t
   implicit none
@@ -611,8 +613,8 @@ contains
             call field_col3(lv%t(c), lv%r(c), lv%mult, lv%n)
             call this%intrp(l + 1)%map(lc%r(c)%x, lv%t(c)%x, &
                  this%msh%nelv, lc%Xh)
-            call lc%gs%op(lc%r(c), GS_OP_ADD)
          end do
+         call lc%gs%op(lc%r(1)%x, lc%r(2)%x, lc%r(3)%x, lc%n, GS_OP_ADD)
          call lc%bc_projector%apply(lc%r(1)%x, lc%r(2)%x, lc%r(3)%x, lc%n)
        end associate
     end do
@@ -652,9 +654,7 @@ contains
     associate (lv => this%lvl(l))
       call lv%tangent%compute_vector(au(1)%x, au(2)%x, au(3)%x, &
            u(1)%x, u(2)%x, u(3)%x, lv%coef, this%msh, lv%Xh)
-      do c = 1, 3
-         call lv%gs%op(au(c), GS_OP_ADD)
-      end do
+      call lv%gs%op(au(1)%x, au(2)%x, au(3)%x, lv%n, GS_OP_ADD)
       call lv%bc_projector%apply(au(1)%x, au(2)%x, au(3)%x, lv%n)
     end associate
   end subroutine solid_pmg_apply
@@ -694,28 +694,44 @@ contains
     associate (lv => this%lvl(l))
       sig = lv%tha / lv%dlt
       rho = 1.0_rp / sig
-      do c = 1, 3
-         call field_col3(lv%d(c), lv%dinv(c), lv%r(c), lv%n)
-         call field_cmult(lv%d(c), 1.0_rp / lv%tha, lv%n)
+      ! d = D^-1 r / theta, z = z + d
+      if (NEKO_BCKND_DEVICE .eq. 1) then
+         call device_solid_cheby_start(lv%z(1)%x_d, lv%z(2)%x_d, &
+              lv%z(3)%x_d, lv%d(1)%x_d, lv%d(2)%x_d, lv%d(3)%x_d, &
+              lv%r(1)%x_d, lv%r(2)%x_d, lv%r(3)%x_d, lv%dinv(1)%x_d, &
+              lv%dinv(2)%x_d, lv%dinv(3)%x_d, 1.0_rp / lv%tha, lv%n)
+      else
+         call solid_cheby_start(lv%z(1)%x, lv%z(2)%x, lv%z(3)%x, &
+              lv%d(1)%x, lv%d(2)%x, lv%d(3)%x, lv%r(1)%x, lv%r(2)%x, &
+              lv%r(3)%x, lv%dinv(1)%x, lv%dinv(2)%x, lv%dinv(3)%x, &
+              1.0_rp / lv%tha, lv%n)
+      end if
+      do i = 1, its - 1
+         call this%apply(l, lv%w, lv%d)
+         ! r = r - w, d = a d + b D^-1 r, z = z + d
+         rho_new = 1.0_rp / (2.0_rp * sig - rho)
+         if (NEKO_BCKND_DEVICE .eq. 1) then
+            call device_solid_cheby_step(lv%z(1)%x_d, lv%z(2)%x_d, &
+                 lv%z(3)%x_d, lv%d(1)%x_d, lv%d(2)%x_d, lv%d(3)%x_d, &
+                 lv%r(1)%x_d, lv%r(2)%x_d, lv%r(3)%x_d, lv%w(1)%x_d, &
+                 lv%w(2)%x_d, lv%w(3)%x_d, lv%dinv(1)%x_d, lv%dinv(2)%x_d, &
+                 lv%dinv(3)%x_d, rho_new * rho, 2.0_rp * rho_new / lv%dlt, &
+                 lv%n)
+         else
+            call solid_cheby_step(lv%z(1)%x, lv%z(2)%x, lv%z(3)%x, &
+                 lv%d(1)%x, lv%d(2)%x, lv%d(3)%x, lv%r(1)%x, lv%r(2)%x, &
+                 lv%r(3)%x, lv%w(1)%x, lv%w(2)%x, lv%w(3)%x, lv%dinv(1)%x, &
+                 lv%dinv(2)%x, lv%dinv(3)%x, rho_new * rho, &
+                 2.0_rp * rho_new / lv%dlt, lv%n)
+         end if
+         rho = rho_new
       end do
-      do i = 1, its
-         do c = 1, 3
-            call field_add2(lv%z(c), lv%d(c), lv%n)
-         end do
-         if (i .eq. its .and. .not. residual) exit
+      if (residual) then
          call this%apply(l, lv%w, lv%d)
          do c = 1, 3
             call field_sub2(lv%r(c), lv%w(c), lv%n)
          end do
-         if (i .eq. its) exit
-         rho_new = 1.0_rp / (2.0_rp * sig - rho)
-         do c = 1, 3
-            call field_cmult(lv%d(c), rho_new * rho, lv%n)
-            call field_addcol3s2(lv%d(c), lv%dinv(c), lv%r(c), &
-                 2.0_rp * rho_new / lv%dlt, lv%n)
-         end do
-         rho = rho_new
-      end do
+      end if
     end associate
   end subroutine solid_pmg_cheby
 
