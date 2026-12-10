@@ -74,6 +74,7 @@ module solid
   use solid_operators, only : solid_internal_force
   use solid_operators_device, only : device_solid_internal_force
   use ax_solid, only : ax_solid_t
+  use solid_pmg, only : solid_pmg_t
   implicit none
   private
 
@@ -174,6 +175,10 @@ module solid
      !! \f$ (\lambda + 2 \mu) A + c_m \rho B \f$ with the Dirichlet
      !! conditions of its component. The type is chosen in the case file.
      type(solid_pc_t) :: pc(3)
+     !> Coupled p-multigrid preconditioner, which acts on the three
+     !! components together and replaces pc(1:3) for the type coupled_pmg.
+     type(solid_pmg_t) :: pmg
+     logical :: pc_coupled = .false.
      character(len=:), allocatable :: pc_type
      type(json_file) :: pc_params
      !> Mass coefficient the preconditioner was built with.
@@ -476,6 +481,13 @@ contains
          '   abs. tol: ', this%newton_abs_tol, '   rel. tol: ', &
          this%newton_rel_tol
     call neko_log%message(log_buf)
+
+    this%pc_coupled = trim(this%pc_type) .eq. 'coupled_pmg'
+    if (this%pc_coupled) then
+       call this%pmg%init(this%pc_params, this%msh, this%Xh, this%dm, &
+            this%gs, this%coef, this%bc_fixed, this%bc_projector, &
+            this%tangent, this%mat)
+    end if
 
     call neko_log%end_section()
   end subroutine solid_init
@@ -888,6 +900,12 @@ contains
     real(kind=rp), intent(in) :: c0
     integer :: c
 
+    this%pc_mass_coef = c0
+    if (this%pc_coupled) then
+       call this%pmg%set_mass(c0)
+       return
+    end if
+
     call cfill(this%coef%h2, c0 * this%mat%rho, this%dm%size())
     if (NEKO_BCKND_DEVICE .eq. 1) then
        call device_memcpy(this%coef%h2, this%coef%h2_d, this%dm%size(), &
@@ -897,7 +915,6 @@ contains
        call precon_factory(this%pc(c)%pc, this%pc_type, this%coef, &
             this%bclst(c), this%pc_params)
     end do
-    this%pc_mass_coef = c0
   end subroutine solid_pc_build
 
   !> Preconditioned conjugate gradient solve of K_T delta = r for the Newton
@@ -920,9 +937,13 @@ contains
       end do
       rtz = 1.0_rp
       do iter = 1, this%ksp_max_iter
-         do c = 1, 3
-            call this%pc(c)%pc%solve(z(c)%x, r(c)%x, n)
-         end do
+         if (this%pc_coupled) then
+            call this%pmg%solve(z, r)
+         else
+            do c = 1, 3
+               call this%pc(c)%pc%solve(z(c)%x, r(c)%x, n)
+            end do
+         end if
          rtz_old = rtz
          rtz = this%proj_dot(r, z)
          beta = rtz / rtz_old
@@ -973,7 +994,7 @@ contains
     real(kind=rp), intent(in) :: load_factor
     real(kind=rp) :: rnorm, fnorm, c0, newton_tol, b(0:2), beta, gamma
     integer :: it, n, c, cg_iter
-    logical :: converged
+    logical :: converged, pmg_tracked
     character(len=LOG_SIZE) :: log_buf
 
     n = this%dm%size()
@@ -1021,6 +1042,7 @@ contains
 
     this%last_ksp_iter = 0
     converged = .false.
+    pmg_tracked = .false.
     do it = 1, this%newton_max_iter + 1
        if (dynamic .and. this%time_scheme .eq. SOLID_GENALPHA) then
           ! Newmark relations with the beta and gamma of generalized-alpha
@@ -1086,6 +1108,12 @@ contains
           call field_rzero(this%dd(c), n)
        end do
        if (rnorm .gt. this%ksp_abs_tol) then
+          ! The coupled preconditioner follows the linearisation state
+          if (this%pc_coupled) then
+             call this%pmg%update(this%dx, this%dy, this%dz, &
+                  .not. pmg_tracked)
+             pmg_tracked = .true.
+          end if
           call this%pcg(cg_iter)
           this%last_ksp_iter = this%last_ksp_iter + cg_iter
           if (this%proj_size .gt. 0) call this%proj_add()
@@ -1505,6 +1533,7 @@ contains
     class(solid_t), intent(inout) :: this
     integer :: c, j
 
+    call this%pmg%free()
     do c = 1, 3
        if (allocated(this%pc(c)%pc)) then
           call this%pc(c)%pc%free()

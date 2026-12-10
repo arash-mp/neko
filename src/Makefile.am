@@ -341,6 +341,7 @@ neko_fortran_SOURCES = \
 	solid/solid_operators.f90\
 	solid/bcknd/device/solid_operators_device.F90\
 	solid/ax_solid.f90\
+	solid/solid_pmg.f90\
 	solid/solid.f90\
 	common/time_step_controller.f90\
 	simulation.f90\
