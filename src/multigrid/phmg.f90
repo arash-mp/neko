@@ -55,7 +55,7 @@ module phmg
   use interpolation, only : interpolator_t
   use json_module, only : json_file
   use json_utils, only : json_get_or_default, json_get
-  use math, only : copy, col2, add2, add2s2, add2s1
+  use math, only : col2, add2, add2s2, add2s1
   use device, only : device_get_ptr, device_stream_wait_event, glb_cmd_queue, &
        glb_cmd_event, device_memcpy, HOST_TO_DEVICE
   use device_math, only : device_rzero, device_copy, device_add2, &
@@ -200,6 +200,7 @@ contains
     integer, allocatable :: lx_lvls(:)
     integer :: n, i, j, st
     class(bc_t), pointer :: bc_j
+    type(interpolator_t) :: h_intrp
     logical :: use_jacobi, use_cheby
     use_jacobi = .true.
     use_cheby = .true.
@@ -257,18 +258,29 @@ contains
        call this%phmg_hrchy%lvl(i)%w%init(this%phmg_hrchy%lvl(i)%dm_Xh)
        call this%phmg_hrchy%lvl(i)%z%init(this%phmg_hrchy%lvl(i)%dm_Xh)
 
+       ! The coefficients of a coarse level are the ones of the fine level
+       ! interpolated to its nodes, element by element, so that they may
+       ! vary in space. Level 0 is the caller's coef.
        this%phmg_hrchy%lvl(i)%coef%ifh2 = coef%ifh2
-       call copy(this%phmg_hrchy%lvl(i)%coef%h1, coef%h1, &
-            this%phmg_hrchy%lvl(i)%dm_Xh%size())
-       call copy(this%phmg_hrchy%lvl(i)%coef%h2, coef%h2, &
-            this%phmg_hrchy%lvl(i)%dm_Xh%size())
-       if (NEKO_BCKND_DEVICE .eq. 1) then
-          call device_memcpy(this%phmg_hrchy%lvl(i)%coef%h1, &
-               this%phmg_hrchy%lvl(i)%coef%h1_d, &
-               this%phmg_hrchy%lvl(i)%dm_Xh%size(), HOST_TO_DEVICE, .false.)
-          call device_memcpy(this%phmg_hrchy%lvl(i)%coef%h2, &
-               this%phmg_hrchy%lvl(i)%coef%h2_d, &
-               this%phmg_hrchy%lvl(i)%dm_Xh%size(), HOST_TO_DEVICE, .true.)
+       if (i .gt. 0) then
+          call h_intrp%init(this%phmg_hrchy%lvl(i)%Xh, coef%Xh)
+          call h_intrp%map_host(this%phmg_hrchy%lvl(i)%coef%h1, &
+               this%phmg_hrchy%lvl(0)%coef%h1, coef%msh%nelv, &
+               this%phmg_hrchy%lvl(i)%Xh)
+          call h_intrp%map_host(this%phmg_hrchy%lvl(i)%coef%h2, &
+               this%phmg_hrchy%lvl(0)%coef%h2, coef%msh%nelv, &
+               this%phmg_hrchy%lvl(i)%Xh)
+          call h_intrp%free()
+          if (NEKO_BCKND_DEVICE .eq. 1) then
+             call device_memcpy(this%phmg_hrchy%lvl(i)%coef%h1, &
+                  this%phmg_hrchy%lvl(i)%coef%h1_d, &
+                  this%phmg_hrchy%lvl(i)%dm_Xh%size(), HOST_TO_DEVICE, &
+                  .false.)
+             call device_memcpy(this%phmg_hrchy%lvl(i)%coef%h2, &
+                  this%phmg_hrchy%lvl(i)%coef%h2_d, &
+                  this%phmg_hrchy%lvl(i)%dm_Xh%size(), HOST_TO_DEVICE, &
+                  .true.)
+          end if
        end if
 
        call this%phmg_hrchy%lvl(i)%bc%init_base(this%phmg_hrchy%lvl(i)%coef)
