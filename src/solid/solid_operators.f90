@@ -38,7 +38,7 @@ module solid_operators
   use num_types, only : rp
   use coefs, only : coef_t
   use solid_material, only : solid_material_t, solid_material_stress, &
-       solid_material_tangent
+       SOLID_MATERIAL_LINEAR
   implicit none
   private
 
@@ -81,6 +81,9 @@ contains
   end subroutine solid_internal_force
 
   !> Tangent stiffness applied to a displacement increment.
+  !! @details Sum factorisation with one pass per reference direction, and
+  !! the material tangent written out for all nodes of an element at once,
+  !! so that the loops over the nodes vectorise.
   !! @param au, av, aw Element-local (unassembled) result.
   !! @param u, v, w Displacement increment.
   !! @param H Displacement gradient of the linearisation state.
@@ -95,25 +98,294 @@ contains
          coef%Xh%lx, coef%msh%nelv) :: u, v, w
     real(kind=rp), intent(in) :: H(3, 3, coef%Xh%lx, coef%Xh%lx, &
          coef%Xh%lx, coef%msh%nelv)
-    real(kind=rp) :: dH(3, 3, coef%Xh%lx, coef%Xh%lx, coef%Xh%lx)
-    real(kind=rp) :: dP(3, 3, coef%Xh%lx, coef%Xh%lx, coef%Xh%lx)
-    integer :: e, i, j, k
+    ! Derivatives along r, s, t of the three components, and the fluxes
+    ! along r, s, t of the three components
+    real(kind=rp), dimension(coef%Xh%lx, coef%Xh%lx, coef%Xh%lx, 3, 3) :: &
+         g, t
+    real(kind=rp) :: Dt(coef%Xh%lx, coef%Xh%lx)
+    integer :: e, lx
+
+    lx = coef%Xh%lx
+    Dt = transpose(coef%Xh%dx)
 
     do e = 1, coef%msh%nelv
-       call element_gradient(dH, u(:, :, :, e), v(:, :, :, e), &
-            w(:, :, :, e), coef, e)
-       do k = 1, coef%Xh%lx
-          do j = 1, coef%Xh%lx
-             do i = 1, coef%Xh%lx
-                call solid_material_tangent(mat, H(:, :, i, j, k, e), &
-                     dH(:, :, i, j, k), dP(:, :, i, j, k))
+       call element_derivatives(g(:, :, :, :, 1), u(:, :, :, e), &
+            coef%Xh%dx, lx)
+       call element_derivatives(g(:, :, :, :, 2), v(:, :, :, e), &
+            coef%Xh%dx, lx)
+       call element_derivatives(g(:, :, :, :, 3), w(:, :, :, e), &
+            coef%Xh%dx, lx)
+       if (mat%law .eq. SOLID_MATERIAL_LINEAR) then
+          call element_tangent_linear(t, g, mat%lambda, mat%mu, &
+               coef%drdx(:, :, :, e), coef%drdy(:, :, :, e), &
+               coef%drdz(:, :, :, e), coef%dsdx(:, :, :, e), &
+               coef%dsdy(:, :, :, e), coef%dsdz(:, :, :, e), &
+               coef%dtdx(:, :, :, e), coef%dtdy(:, :, :, e), &
+               coef%dtdz(:, :, :, e), coef%jacinv(:, :, :, e), &
+               coef%Xh%w3, lx**3)
+       else
+          call element_tangent_stvk(t, g, H(:, :, :, :, :, e), mat%lambda, &
+               mat%mu, coef%drdx(:, :, :, e), coef%drdy(:, :, :, e), &
+               coef%drdz(:, :, :, e), coef%dsdx(:, :, :, e), &
+               coef%dsdy(:, :, :, e), coef%dsdz(:, :, :, e), &
+               coef%dtdx(:, :, :, e), coef%dtdy(:, :, :, e), &
+               coef%dtdz(:, :, :, e), coef%jacinv(:, :, :, e), &
+               coef%Xh%w3, lx**3)
+       end if
+       call element_derivatives_transpose(au(:, :, :, e), &
+            t(:, :, :, :, 1), Dt, lx)
+       call element_derivatives_transpose(av(:, :, :, e), &
+            t(:, :, :, :, 2), Dt, lx)
+       call element_derivatives_transpose(aw(:, :, :, e), &
+            t(:, :, :, :, 3), Dt, lx)
+    end do
+  end subroutine solid_tangent_apply
+
+  !> Derivatives of a scalar along the reference directions in one
+  !! element, g(:, :, :, m) = d u / d r_m.
+  pure subroutine element_derivatives(g, u, D, lx)
+    integer, intent(in) :: lx
+    real(kind=rp), intent(out) :: g(lx, lx, lx, 3)
+    real(kind=rp), intent(in) :: u(lx, lx, lx)
+    real(kind=rp), intent(in) :: D(lx, lx)
+    integer :: i, j, k, l
+
+    g = 0.0_rp
+    do k = 1, lx
+       do j = 1, lx
+          do l = 1, lx
+             do i = 1, lx
+                g(i, j, k, 1) = g(i, j, k, 1) + D(i, l) * u(l, j, k)
              end do
           end do
        end do
-       call element_weak_divergence(au(:, :, :, e), av(:, :, :, e), &
-            aw(:, :, :, e), dP, coef, e)
     end do
-  end subroutine solid_tangent_apply
+    do k = 1, lx
+       do l = 1, lx
+          do j = 1, lx
+             do i = 1, lx
+                g(i, j, k, 2) = g(i, j, k, 2) + D(j, l) * u(i, l, k)
+             end do
+          end do
+       end do
+    end do
+    do l = 1, lx
+       do k = 1, lx
+          do j = 1, lx
+             do i = 1, lx
+                g(i, j, k, 3) = g(i, j, k, 3) + D(k, l) * u(i, j, l)
+             end do
+          end do
+       end do
+    end do
+  end subroutine element_derivatives
+
+  !> Transpose of `element_derivatives`,
+  !! f = sum over m of D_m^T t(:, :, :, m).
+  !! @param Dt Transpose of the derivative matrix.
+  pure subroutine element_derivatives_transpose(f, t, Dt, lx)
+    integer, intent(in) :: lx
+    real(kind=rp), intent(out) :: f(lx, lx, lx)
+    real(kind=rp), intent(in) :: t(lx, lx, lx, 3)
+    real(kind=rp), intent(in) :: Dt(lx, lx)
+    integer :: i, j, k, l
+
+    f = 0.0_rp
+    do k = 1, lx
+       do j = 1, lx
+          do l = 1, lx
+             do i = 1, lx
+                f(i, j, k) = f(i, j, k) + Dt(i, l) * t(l, j, k, 1)
+             end do
+          end do
+       end do
+    end do
+    do k = 1, lx
+       do l = 1, lx
+          do j = 1, lx
+             do i = 1, lx
+                f(i, j, k) = f(i, j, k) + Dt(j, l) * t(i, l, k, 2)
+             end do
+          end do
+       end do
+    end do
+    do l = 1, lx
+       do k = 1, lx
+          do j = 1, lx
+             do i = 1, lx
+                f(i, j, k) = f(i, j, k) + Dt(k, l) * t(i, j, l, 3)
+             end do
+          end do
+       end do
+    end do
+  end subroutine element_derivatives_transpose
+
+  !> St. Venant-Kirchhoff tangent at the n nodes of one element: from the
+  !! reference derivatives g(node, direction, component) of the increment
+  !! to the fluxes t(node, direction, component) that
+  !! `element_derivatives_transpose` takes.
+  !! @details dP = dH S + F dS with F = I + H, E = (H + H^T + H^T H) / 2,
+  !! S = lambda tr(E) I + 2 mu E, dE = sym(F^T dH) and
+  !! dS = lambda tr(dE) I + 2 mu dE, the same relations as
+  !! `solid_material_tangent`. The metric arrays hold the inverse metrics
+  !! times the Jacobian.
+  pure subroutine element_tangent_stvk(t, g, H, lambda, mu, rx, ry, rz, &
+       sx, sy, sz, tx, ty, tz, jacinv, w3, n)
+    integer, intent(in) :: n
+    real(kind=rp), intent(out) :: t(n, 3, 3)
+    real(kind=rp), intent(in) :: g(n, 3, 3)
+    real(kind=rp), intent(in) :: H(3, 3, n)
+    real(kind=rp), intent(in) :: lambda, mu
+    real(kind=rp), intent(in), dimension(n) :: rx, ry, rz, sx, sy, sz, &
+         tx, ty, tz, jacinv, w3
+    real(kind=rp) :: d11, d12, d13, d21, d22, d23, d31, d32, d33
+    real(kind=rp) :: f11, f12, f13, f21, f22, f23, f31, f32, f33
+    real(kind=rp) :: s11, s12, s13, s22, s23, s33, tr
+    real(kind=rp) :: m11, m12, m13, m21, m22, m23, m31, m32, m33
+    real(kind=rp) :: e11, e12, e13, e22, e23, e33
+    real(kind=rp) :: p11, p12, p13, p21, p22, p23, p31, p32, p33
+    real(kind=rp) :: ji, mu2
+    integer :: q
+
+    mu2 = 2.0_rp * mu
+    do q = 1, n
+       ! Gradient of the increment, d(a, j) = d u_a / d X_j
+       ji = jacinv(q)
+       d11 = (g(q, 1, 1) * rx(q) + g(q, 2, 1) * sx(q) + g(q, 3, 1) * tx(q)) * ji
+       d12 = (g(q, 1, 1) * ry(q) + g(q, 2, 1) * sy(q) + g(q, 3, 1) * ty(q)) * ji
+       d13 = (g(q, 1, 1) * rz(q) + g(q, 2, 1) * sz(q) + g(q, 3, 1) * tz(q)) * ji
+       d21 = (g(q, 1, 2) * rx(q) + g(q, 2, 2) * sx(q) + g(q, 3, 2) * tx(q)) * ji
+       d22 = (g(q, 1, 2) * ry(q) + g(q, 2, 2) * sy(q) + g(q, 3, 2) * ty(q)) * ji
+       d23 = (g(q, 1, 2) * rz(q) + g(q, 2, 2) * sz(q) + g(q, 3, 2) * tz(q)) * ji
+       d31 = (g(q, 1, 3) * rx(q) + g(q, 2, 3) * sx(q) + g(q, 3, 3) * tx(q)) * ji
+       d32 = (g(q, 1, 3) * ry(q) + g(q, 2, 3) * sy(q) + g(q, 3, 3) * ty(q)) * ji
+       d33 = (g(q, 1, 3) * rz(q) + g(q, 2, 3) * sz(q) + g(q, 3, 3) * tz(q)) * ji
+
+       ! Deformation gradient and second Piola-Kirchhoff stress of the
+       ! linearisation state
+       f11 = H(1, 1, q) + 1.0_rp
+       f12 = H(1, 2, q)
+       f13 = H(1, 3, q)
+       f21 = H(2, 1, q)
+       f22 = H(2, 2, q) + 1.0_rp
+       f23 = H(2, 3, q)
+       f31 = H(3, 1, q)
+       f32 = H(3, 2, q)
+       f33 = H(3, 3, q) + 1.0_rp
+       ! E = (F^T F - I) / 2
+       e11 = 0.5_rp * (f11 * f11 + f21 * f21 + f31 * f31 - 1.0_rp)
+       e22 = 0.5_rp * (f12 * f12 + f22 * f22 + f32 * f32 - 1.0_rp)
+       e33 = 0.5_rp * (f13 * f13 + f23 * f23 + f33 * f33 - 1.0_rp)
+       e12 = 0.5_rp * (f11 * f12 + f21 * f22 + f31 * f32)
+       e13 = 0.5_rp * (f11 * f13 + f21 * f23 + f31 * f33)
+       e23 = 0.5_rp * (f12 * f13 + f22 * f23 + f32 * f33)
+       tr = lambda * (e11 + e22 + e33)
+       s11 = mu2 * e11 + tr
+       s22 = mu2 * e22 + tr
+       s33 = mu2 * e33 + tr
+       s12 = mu2 * e12
+       s13 = mu2 * e13
+       s23 = mu2 * e23
+
+       ! M = F^T dH, dE = sym(M), dS = lambda tr(dE) I + 2 mu dE (kept in
+       ! e11 ... e33)
+       m11 = f11 * d11 + f21 * d21 + f31 * d31
+       m12 = f11 * d12 + f21 * d22 + f31 * d32
+       m13 = f11 * d13 + f21 * d23 + f31 * d33
+       m21 = f12 * d11 + f22 * d21 + f32 * d31
+       m22 = f12 * d12 + f22 * d22 + f32 * d32
+       m23 = f12 * d13 + f22 * d23 + f32 * d33
+       m31 = f13 * d11 + f23 * d21 + f33 * d31
+       m32 = f13 * d12 + f23 * d22 + f33 * d32
+       m33 = f13 * d13 + f23 * d23 + f33 * d33
+       tr = lambda * (m11 + m22 + m33)
+       e11 = mu2 * m11 + tr
+       e22 = mu2 * m22 + tr
+       e33 = mu2 * m33 + tr
+       e12 = mu * (m12 + m21)
+       e13 = mu * (m13 + m31)
+       e23 = mu * (m23 + m32)
+
+       ! dP = dH S + F dS
+       p11 = d11 * s11 + d12 * s12 + d13 * s13 + &
+            f11 * e11 + f12 * e12 + f13 * e13
+       p12 = d11 * s12 + d12 * s22 + d13 * s23 + &
+            f11 * e12 + f12 * e22 + f13 * e23
+       p13 = d11 * s13 + d12 * s23 + d13 * s33 + &
+            f11 * e13 + f12 * e23 + f13 * e33
+       p21 = d21 * s11 + d22 * s12 + d23 * s13 + &
+            f21 * e11 + f22 * e12 + f23 * e13
+       p22 = d21 * s12 + d22 * s22 + d23 * s23 + &
+            f21 * e12 + f22 * e22 + f23 * e23
+       p23 = d21 * s13 + d22 * s23 + d23 * s33 + &
+            f21 * e13 + f22 * e23 + f23 * e33
+       p31 = d31 * s11 + d32 * s12 + d33 * s13 + &
+            f31 * e11 + f32 * e12 + f33 * e13
+       p32 = d31 * s12 + d32 * s22 + d33 * s23 + &
+            f31 * e12 + f32 * e22 + f33 * e23
+       p33 = d31 * s13 + d32 * s23 + d33 * s33 + &
+            f31 * e13 + f32 * e23 + f33 * e33
+
+       ! Fluxes along r, s, t
+       t(q, 1, 1) = w3(q) * (p11 * rx(q) + p12 * ry(q) + p13 * rz(q))
+       t(q, 2, 1) = w3(q) * (p11 * sx(q) + p12 * sy(q) + p13 * sz(q))
+       t(q, 3, 1) = w3(q) * (p11 * tx(q) + p12 * ty(q) + p13 * tz(q))
+       t(q, 1, 2) = w3(q) * (p21 * rx(q) + p22 * ry(q) + p23 * rz(q))
+       t(q, 2, 2) = w3(q) * (p21 * sx(q) + p22 * sy(q) + p23 * sz(q))
+       t(q, 3, 2) = w3(q) * (p21 * tx(q) + p22 * ty(q) + p23 * tz(q))
+       t(q, 1, 3) = w3(q) * (p31 * rx(q) + p32 * ry(q) + p33 * rz(q))
+       t(q, 2, 3) = w3(q) * (p31 * sx(q) + p32 * sy(q) + p33 * sz(q))
+       t(q, 3, 3) = w3(q) * (p31 * tx(q) + p32 * ty(q) + p33 * tz(q))
+    end do
+  end subroutine element_tangent_stvk
+
+  !> Linear elastic tangent at the n nodes of one element, see
+  !! `element_tangent_stvk` for the arguments:
+  !! dP = lambda tr(dE) I + 2 mu dE with dE = sym(dH).
+  pure subroutine element_tangent_linear(t, g, lambda, mu, rx, ry, rz, &
+       sx, sy, sz, tx, ty, tz, jacinv, w3, n)
+    integer, intent(in) :: n
+    real(kind=rp), intent(out) :: t(n, 3, 3)
+    real(kind=rp), intent(in) :: g(n, 3, 3)
+    real(kind=rp), intent(in) :: lambda, mu
+    real(kind=rp), intent(in), dimension(n) :: rx, ry, rz, sx, sy, sz, &
+         tx, ty, tz, jacinv, w3
+    real(kind=rp) :: d11, d12, d13, d21, d22, d23, d31, d32, d33
+    real(kind=rp) :: p11, p12, p13, p22, p23, p33, tr, ji, mu2
+    integer :: q
+
+    mu2 = 2.0_rp * mu
+    do q = 1, n
+       ji = jacinv(q)
+       d11 = (g(q, 1, 1) * rx(q) + g(q, 2, 1) * sx(q) + g(q, 3, 1) * tx(q)) * ji
+       d12 = (g(q, 1, 1) * ry(q) + g(q, 2, 1) * sy(q) + g(q, 3, 1) * ty(q)) * ji
+       d13 = (g(q, 1, 1) * rz(q) + g(q, 2, 1) * sz(q) + g(q, 3, 1) * tz(q)) * ji
+       d21 = (g(q, 1, 2) * rx(q) + g(q, 2, 2) * sx(q) + g(q, 3, 2) * tx(q)) * ji
+       d22 = (g(q, 1, 2) * ry(q) + g(q, 2, 2) * sy(q) + g(q, 3, 2) * ty(q)) * ji
+       d23 = (g(q, 1, 2) * rz(q) + g(q, 2, 2) * sz(q) + g(q, 3, 2) * tz(q)) * ji
+       d31 = (g(q, 1, 3) * rx(q) + g(q, 2, 3) * sx(q) + g(q, 3, 3) * tx(q)) * ji
+       d32 = (g(q, 1, 3) * ry(q) + g(q, 2, 3) * sy(q) + g(q, 3, 3) * ty(q)) * ji
+       d33 = (g(q, 1, 3) * rz(q) + g(q, 2, 3) * sz(q) + g(q, 3, 3) * tz(q)) * ji
+
+       tr = lambda * (d11 + d22 + d33)
+       p11 = mu2 * d11 + tr
+       p22 = mu2 * d22 + tr
+       p33 = mu2 * d33 + tr
+       p12 = mu * (d12 + d21)
+       p13 = mu * (d13 + d31)
+       p23 = mu * (d23 + d32)
+
+       t(q, 1, 1) = w3(q) * (p11 * rx(q) + p12 * ry(q) + p13 * rz(q))
+       t(q, 2, 1) = w3(q) * (p11 * sx(q) + p12 * sy(q) + p13 * sz(q))
+       t(q, 3, 1) = w3(q) * (p11 * tx(q) + p12 * ty(q) + p13 * tz(q))
+       t(q, 1, 2) = w3(q) * (p12 * rx(q) + p22 * ry(q) + p23 * rz(q))
+       t(q, 2, 2) = w3(q) * (p12 * sx(q) + p22 * sy(q) + p23 * sz(q))
+       t(q, 3, 2) = w3(q) * (p12 * tx(q) + p22 * ty(q) + p23 * tz(q))
+       t(q, 1, 3) = w3(q) * (p13 * rx(q) + p23 * ry(q) + p33 * rz(q))
+       t(q, 2, 3) = w3(q) * (p13 * sx(q) + p23 * sy(q) + p33 * sz(q))
+       t(q, 3, 3) = w3(q) * (p13 * tx(q) + p23 * ty(q) + p33 * tz(q))
+    end do
+  end subroutine element_tangent_linear
 
   !> Gradient of a vector field in one element,
   !! G(a, j) = d u_a / d X_j.
