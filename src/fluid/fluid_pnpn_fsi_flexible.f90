@@ -414,10 +414,7 @@ contains
        fname = fname // '.csv'
     end if
     call this%results_file%init(fname)
-    call this%results_file%set_header('time,disp_x,disp_y,disp_z,' // &
-         'sub_iterations,converged,interface_residual,wall_time')
     call this%results_file%set_overwrite(.true.)
-    call this%results_row%init(7)
 
     ! The mesh moves, so the pressure operator changes between solves and a
     ! stored projection basis is no longer orthonormal for it.
@@ -528,6 +525,8 @@ contains
     class(fluid_pnpn_fsi_flex_t), target, intent(inout) :: this
     type(solid_t), target, intent(inout) :: solid
     real(kind=rp), allocatable :: x(:), y(:), z(:)
+    character(len=:), allocatable :: header
+    character(len=12) :: p_str
     integer :: i, k, n_f
 
     call neko_log%section("Flexible fluid-structure interaction")
@@ -560,6 +559,18 @@ contains
     allocate(this%sig(6, this%solid%n_if))
     call this%buf_s%init(this%solid%n_if)
     allocate(this%vf(3, this%solid%n_if))
+
+    ! Time series: the displacement of each monitored point of the solid,
+    ! then the sub-iteration columns
+    header = 'time,'
+    do i = 1, this%solid%n_monitor
+       write(p_str, '(I0)') i
+       header = header // 'disp_x_' // trim(p_str) // ',disp_y_' // &
+            trim(p_str) // ',disp_z_' // trim(p_str) // ','
+    end do
+    header = header // 'sub_iterations,converged,interface_residual,wall_time'
+    call this%results_file%set_header(header)
+    call this%results_row%init(3 * this%solid%n_monitor + 4)
 
     call this%chkp_register()
 
@@ -1145,7 +1156,8 @@ contains
     class(fluid_pnpn_fsi_flex_t), target, intent(inout) :: this
     type(time_state_t), intent(in) :: time
     type(time_step_controller_t), intent(in) :: dt_controller
-    real(kind=rp) :: rnorm, res_target, d(3)
+    real(kind=rp) :: rnorm, res_target
+    real(kind=rp), allocatable :: d(:, :)
     real(kind=rp) :: tau(3), lag
     integer :: j, m, nstall
     logical :: stagnated, resolved
@@ -1452,9 +1464,6 @@ contains
 
     call this%solid%commit()
 
-    ! Time, monitored displacement, sub-iterations, residual, wall time
-    d = 0.0_rp
-    if (this%solid%has_monitor) d = this%solid%monitor_value()
     call neko_log%message('----------FSI summary----------')
     if (converged) then
        write(log_buf, '(A,I0,A)') 'Sub-iterations :   ', nsub, &
@@ -1474,18 +1483,26 @@ contains
          '   fluid', t_fluid, '   solid', t_solid, '   total', &
          MPI_Wtime() - t0
     call neko_log%message(log_buf)
-    write(log_buf, '(A12,A3,A14,3(2x,A14))') 'Monitor     ', ' | ', &
-         't:', 'ux:', 'uy:', 'uz:'
-    call neko_log%message(log_buf)
-    write(log_buf, '(A12,A3,ES14.7,3(2x,ES14.7))') step_str, ' | ', time%t, d
-    call neko_log%message(log_buf)
 
-    this%results_row%x(1:3) = d
-    this%results_row%x(4) = real(nsub, kind=rp)
-    this%results_row%x(5) = merge(1.0_rp, 0.0_rp, converged)
-    if (stagnated) this%results_row%x(5) = 2.0_rp
-    this%results_row%x(6) = rnorm
-    this%results_row%x(7) = real(MPI_Wtime() - t0, kind=rp)
+    ! Time, monitored displacements, sub-iterations, residual, wall time
+    k = 3 * this%solid%n_monitor
+    if (this%solid%n_monitor .gt. 0) then
+       d = this%solid%monitor_value()
+       write(log_buf, '(A12,A3,A7,3(3x,A14))') 'Monitor     ', ' | ', &
+            'point:', 'disp_x:', 'disp_y:', 'disp_z:'
+       call neko_log%message(log_buf)
+       do i = 1, this%solid%n_monitor
+          write(log_buf, '(A12,A3,I7,3(3x,ES14.7))') step_str, ' | ', i, &
+               d(:, i)
+          call neko_log%message(log_buf)
+       end do
+       this%results_row%x(1:k) = reshape(d, [k])
+    end if
+    this%results_row%x(k + 1) = real(nsub, kind=rp)
+    this%results_row%x(k + 2) = merge(1.0_rp, 0.0_rp, converged)
+    if (stagnated) this%results_row%x(k + 2) = 2.0_rp
+    this%results_row%x(k + 3) = rnorm
+    this%results_row%x(k + 4) = real(MPI_Wtime() - t0, kind=rp)
     call this%results_file%write(this%results_row, time%t)
 
     call this%solid%output(real(time%t, kind=rp), time%tstep)

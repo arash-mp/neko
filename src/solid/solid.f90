@@ -228,10 +228,11 @@ module solid
      integer :: output_every = 0
      integer :: output_count = 0
 
-     !> Monitored point: owner rank and linear index of the nearest node.
-     logical :: has_monitor = .false.
-     integer :: monitor_rank = -1
-     integer :: monitor_idx = 0
+     !> Monitored points: for each one the owner rank and the linear index
+     !! of the nearest node.
+     integer :: n_monitor = 0
+     integer, allocatable :: monitor_rank(:)
+     integer, allocatable :: monitor_idx(:)
    contains
      procedure, pass(this) :: init => solid_init
      procedure, pass(this) :: free => solid_free
@@ -488,10 +489,6 @@ contains
     this%tangent%H_d = this%H_d
     this%tangent%mat => this%mat
 
-    if (params%valid_path('monitor_point')) then
-       call json_get(params, 'monitor_point', vec, expected_size = 3)
-       call this%setup_monitor(vec)
-    end if
     call json_get_or_default(params, 'output_every', this%output_every, 0)
     if (this%output_every .lt. 0) then
        call neko_error("solid: 'output_every' must not be negative")
@@ -535,6 +532,10 @@ contains
             'Line search     : critical_point   max steps: ', &
             this%line_search_max_steps, '   tol: ', this%line_search_tol
        call neko_log%message(log_buf)
+    end if
+
+    if (params%valid_path('monitor_points')) then
+       call this%setup_monitor(params)
     end if
 
     this%pc_coupled = trim(this%pc_type) .eq. 'coupled_pmg'
@@ -645,58 +646,97 @@ contains
     end do
   end subroutine solid_setup_bcs
 
-  !> Find the node nearest to a point, to monitor its displacement.
-  subroutine solid_setup_monitor(this, point)
+  !> Find the node nearest to each point of `monitor_points`, to monitor
+  !! its displacement, and list the points and the nodes found.
+  !! @param params The solid parameters, i.e. the `solid` block.
+  subroutine solid_setup_monitor(this, params)
     class(solid_t), intent(inout) :: this
-    real(kind=rp), intent(in) :: point(3)
-    real(kind=rp) :: dist, dmin, dmin_glb
-    integer :: i, imin, ierr, rank_glb
+    type(json_file), intent(inout) :: params
+    real(kind=rp), allocatable :: point(:)
+    real(kind=rp) :: dist, dmin, dmin_glb, node(3)
+    integer :: i, p, imin, ierr, rank_glb
+    character(len=LOG_SIZE) :: log_buf
+    character(len=32) :: path
+    character(len=6) :: p_str
 
-    dmin = huge(0.0_rp)
-    imin = 0
-    do i = 1, this%dm%size()
-       dist = (this%dm%x%x(i, 1, 1, 1) - point(1))**2 + &
-            (this%dm%y%x(i, 1, 1, 1) - point(2))**2 + &
-            (this%dm%z%x(i, 1, 1, 1) - point(3))**2
-       if (dist .lt. dmin) then
-          dmin = dist
-          imin = i
+    call params%info('monitor_points', n_children = this%n_monitor)
+    allocate(this%monitor_rank(this%n_monitor))
+    allocate(this%monitor_idx(this%n_monitor))
+
+    call neko_log%message('------Solid monitor points-----')
+    write(log_buf, '(A6,A3,A9,3(3x,A14))') 'Point ', ' | ', '', &
+         'x:', 'y:', 'z:'
+    call neko_log%message(log_buf)
+
+    do p = 1, this%n_monitor
+       write(path, '(A,I0,A)') 'monitor_points(', p, ')'
+       call json_get(params, trim(path), point, expected_size = 3)
+
+       dmin = huge(0.0_rp)
+       imin = 0
+       do i = 1, this%dm%size()
+          dist = (this%dm%x%x(i, 1, 1, 1) - point(1))**2 + &
+               (this%dm%y%x(i, 1, 1, 1) - point(2))**2 + &
+               (this%dm%z%x(i, 1, 1, 1) - point(3))**2
+          if (dist .lt. dmin) then
+             dmin = dist
+             imin = i
+          end if
+       end do
+
+       call MPI_Allreduce(dmin, dmin_glb, 1, MPI_REAL_PRECISION, MPI_MIN, &
+            NEKO_COMM, ierr)
+       ! Lowest rank among the ones that hold a nearest node
+       rank_glb = huge(0)
+       if (dmin .le. dmin_glb) rank_glb = pe_rank
+       call MPI_Allreduce(MPI_IN_PLACE, rank_glb, 1, MPI_INTEGER, MPI_MIN, &
+            NEKO_COMM, ierr)
+
+       this%monitor_rank(p) = rank_glb
+       this%monitor_idx(p) = imin
+
+       ! Undeformed position of the node found
+       node = 0.0_rp
+       if (pe_rank .eq. rank_glb) then
+          node(1) = this%dm%x%x(imin, 1, 1, 1)
+          node(2) = this%dm%y%x(imin, 1, 1, 1)
+          node(3) = this%dm%z%x(imin, 1, 1, 1)
        end if
+       call MPI_Allreduce(MPI_IN_PLACE, node, 3, MPI_REAL_PRECISION, MPI_SUM, &
+            NEKO_COMM, ierr)
+
+       write(p_str, '(I6)') p
+       p_str = adjustl(p_str)
+       write(log_buf, '(A6,A3,A9,3(3x,ES14.7))') p_str, ' | ', 'requested', &
+            point
+       call neko_log%message(log_buf)
+       write(log_buf, '(A6,A3,A9,3(3x,ES14.7))') p_str, ' | ', 'nearest  ', node
+       call neko_log%message(log_buf)
     end do
-
-    call MPI_Allreduce(dmin, dmin_glb, 1, MPI_REAL_PRECISION, MPI_MIN, &
-         NEKO_COMM, ierr)
-    ! Lowest rank among the ones that hold a nearest node
-    rank_glb = huge(0)
-    if (dmin .le. dmin_glb) rank_glb = pe_rank
-    call MPI_Allreduce(MPI_IN_PLACE, rank_glb, 1, MPI_INTEGER, MPI_MIN, &
-         NEKO_COMM, ierr)
-
-    this%has_monitor = .true.
-    this%monitor_rank = rank_glb
-    this%monitor_idx = imin
   end subroutine solid_setup_monitor
 
-  !> Trial displacement of the monitored point.
+  !> Trial displacement of the monitored points, one column per point.
   function solid_monitor_value(this) result(d)
     class(solid_t), intent(inout) :: this
-    real(kind=rp) :: d(3)
-    integer :: ierr
+    real(kind=rp) :: d(3, this%n_monitor)
+    integer :: p, ierr
 
-    if (.not. this%has_monitor) then
-       call neko_error("solid: no 'monitor_point' in the case file")
+    if (this%n_monitor .eq. 0) then
+       call neko_error("solid: no 'monitor_points' in the case file")
     end if
+    call this%dx%copy_from(DEVICE_TO_HOST, .false.)
+    call this%dy%copy_from(DEVICE_TO_HOST, .false.)
+    call this%dz%copy_from(DEVICE_TO_HOST, .true.)
     d = 0.0_rp
-    if (pe_rank .eq. this%monitor_rank) then
-       call this%dx%copy_from(DEVICE_TO_HOST, .false.)
-       call this%dy%copy_from(DEVICE_TO_HOST, .false.)
-       call this%dz%copy_from(DEVICE_TO_HOST, .true.)
-       d(1) = this%dx%x(this%monitor_idx, 1, 1, 1)
-       d(2) = this%dy%x(this%monitor_idx, 1, 1, 1)
-       d(3) = this%dz%x(this%monitor_idx, 1, 1, 1)
-    end if
-    call MPI_Allreduce(MPI_IN_PLACE, d, 3, MPI_REAL_PRECISION, MPI_SUM, &
-         NEKO_COMM, ierr)
+    do p = 1, this%n_monitor
+       if (pe_rank .eq. this%monitor_rank(p)) then
+          d(1, p) = this%dx%x(this%monitor_idx(p), 1, 1, 1)
+          d(2, p) = this%dy%x(this%monitor_idx(p), 1, 1, 1)
+          d(3, p) = this%dz%x(this%monitor_idx(p), 1, 1, 1)
+       end if
+    end do
+    call MPI_Allreduce(MPI_IN_PLACE, d, 3 * this%n_monitor, &
+         MPI_REAL_PRECISION, MPI_SUM, NEKO_COMM, ierr)
   end function solid_monitor_value
 
   !> Scaled L2 norm of an assembled vector field.
