@@ -1339,14 +1339,14 @@ contains
           ! relative to the velocity given to the fluid in this pass
           res_target = this%tol * this%interface_rms(this%vs - this%r)
        end if
-       write(log_buf, '(A12,A3,A11,3x,A7,3x,A15,3x,A15)') &
-            'Solid       ', ' | ', 'Newton its:', 'CG its:', &
-            'Start residual:', 'Final residual:'
+       write(log_buf, '(A12,A3,A7,1x,A7,1x,A15,1x,A15,1x,A15)') &
+            'Solid       ', ' | ', 'Newton:', 'CG:', &
+            'Start res.:', 'Final res.:', 'Tolerance:'
        call neko_log%message(log_buf)
-       write(log_buf, '(A12,A3,I11,3x,I7,3x,E15.9,3x,E15.9)') &
+       write(log_buf, '(A12,A3,I7,1x,I7,1x,E15.9,1x,E15.9,1x,E15.9)') &
             step_str, ' | ', this%solid%last_newton_iter, &
             this%solid%last_ksp_iter, this%solid%last_res_start, &
-            this%solid%last_res_final
+            this%solid%last_res_final, this%solid%last_tol
        call neko_log%message(log_buf)
        write(log_buf, '(A12,A3,A15,3x,A15,3x,A21)') &
             'Interface   ', ' | ', 'Residual:', 'Target:', &

@@ -216,6 +216,9 @@ module solid
      !> Newton residual at the start and at the end of the last solve.
      real(kind=rp) :: last_res_start = 0.0_rp
      real(kind=rp) :: last_res_final = 0.0_rp
+     !> Tolerance the residual norm of the last Newton solve was compared
+     !! with.
+     real(kind=rp) :: last_tol = 0.0_rp
 
      !> Number of load increments of a static solve.
      integer :: load_steps = 1
@@ -1088,6 +1091,7 @@ contains
     converged = .false.
     pmg_tracked = .false.
     newton_tol = max(this%newton_abs_tol, this%newton_rel_tol * fnorm)
+    this%last_tol = newton_tol
     call trial_residual()
     this%last_res_start = rnorm
     do it = 0, this%newton_max_iter
