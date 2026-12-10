@@ -35,16 +35,22 @@
 !! together. Every level applies the full tangent \f$ c_m \rho B + K_T(H) \f$
 !! at its own polynomial order, linearised about the current displacement
 !! interpolated to that level, and smooths with Chebyshev iterations
-!! accelerated by the diagonal. On the coarsest level the lowest modes of
-!! the tangent are removed exactly by a Galerkin projection on a small set
-!! of vectors, and Chebyshev iterations treat the rest. The vectors follow
-!! the lowest eigenvectors of the pencil (tangent, mass) of the coarsest
-!! level by block preconditioned steepest descent with a Rayleigh-Ritz
-!! step, one sweep per Newton solve.
+!! accelerated by the diagonal. The coarsest level has two solvers, chosen
+!! by `coarse_grid.type`.
+!!
+!! `modes`: the lowest modes of the tangent are removed exactly by a
+!! Galerkin projection on a small set of vectors, and Chebyshev iterations
+!! treat the rest. The vectors follow the lowest eigenvectors of the pencil
+!! (tangent, mass) of the coarsest level by block preconditioned steepest
+!! descent with a Rayleigh-Ritz step, one sweep per Newton solve.
+!!
+!! `amg`: Chebyshev iterations before and after the correction of an
+!! aggregation multigrid whose unknowns are the rigid body modes of the
+!! aggregates, see solid_amg.
 !!
 !! All field operations go through field_math and the solid operators, so
 !! the same code runs on the CPU and on a device. The small dense problems
-!! of the mode set are solved on the host with LAPACK.
+!! of the coarsest level are solved on the host with LAPACK.
 module solid_pmg
   use num_types, only : rp, dp
   use json_module, only : json_file
@@ -75,6 +81,7 @@ module solid_pmg
   use solid_operators, only : solid_internal_force
   use solid_operators_device, only : device_solid_internal_force
   use ax_solid, only : ax_solid_t
+  use solid_amg, only : solid_amg_t
   implicit none
   private
 
@@ -152,7 +159,13 @@ module solid_pmg
      integer :: n_modes = 24
      integer :: initial_sweeps = 20
      integer :: tracking_sweeps = 1
-     logical :: modes_set = .false.
+     logical :: coarse_set = .false.
+     !> Solver of the coarsest level: 'modes' or 'amg'.
+     character(len=:), allocatable :: coarse_type
+     !> Aggregation multigrid with rigid body modes below the coarsest
+     !! level, and the number of its corrections per cycle.
+     type(solid_amg_t) :: amg
+     integer :: amg_cycles = 2
      !> Deflated vectors Z and tangent times Z, first index is the
      !! displacement component, second the vector. W, AW and the two
      !! scratch sets belong to the tracking sweep.
@@ -229,8 +242,8 @@ contains
     type(ax_solid_t), intent(inout), target :: tangent
     type(solid_material_t), intent(inout), target :: mat
     integer, allocatable :: sched(:)
-    integer :: l, c, lx
-    real(kind=rp) :: dummy
+    integer :: l, c, lx, amg_its, amg_aggregates
+    real(kind=rp) :: dummy, amg_ratio
     character(len=LOG_SIZE) :: log_buf
 
     call this%free()
@@ -240,15 +253,35 @@ contains
          this%smoother_its, 2)
     call json_get_or_default(params, 'smoother_eigenvalue_ratio', &
          this%smoother_ratio, 10.0_rp)
-    call json_get_or_default(params, 'coarse_grid.iterations', &
-         this%coarse_its, 8)
-    call json_get_or_default(params, 'coarse_grid.eigenvalue_ratio', &
-         this%coarse_ratio, 30.0_rp)
-    call json_get_or_default(params, 'coarse_grid.modes', this%n_modes, 24)
-    call json_get_or_default(params, 'coarse_grid.initial_sweeps', &
-         this%initial_sweeps, 20)
-    call json_get_or_default(params, 'coarse_grid.tracking_sweeps', &
-         this%tracking_sweeps, 1)
+    call json_get(params, 'coarse_grid.type', this%coarse_type)
+    select case (this%coarse_type)
+    case ('modes')
+       call json_get_or_default(params, 'coarse_grid.iterations', &
+            this%coarse_its, 8)
+       call json_get_or_default(params, 'coarse_grid.eigenvalue_ratio', &
+            this%coarse_ratio, 30.0_rp)
+       call json_get_or_default(params, 'coarse_grid.modes', this%n_modes, 24)
+       call json_get_or_default(params, 'coarse_grid.initial_sweeps', &
+            this%initial_sweeps, 20)
+       call json_get_or_default(params, 'coarse_grid.tracking_sweeps', &
+            this%tracking_sweeps, 1)
+    case ('amg')
+       ! The coarsest level is a smoother here, with the interval of one
+       call json_get_or_default(params, 'coarse_grid.iterations', &
+            this%coarse_its, 2)
+       call json_get_or_default(params, 'coarse_grid.eigenvalue_ratio', &
+            this%coarse_ratio, 10.0_rp)
+       call json_get_or_default(params, 'coarse_grid.amg.aggregates', &
+            amg_aggregates, 64)
+       call json_get_or_default(params, &
+            'coarse_grid.amg.smoother_iterations', amg_its, 2)
+       call json_get_or_default(params, &
+            'coarse_grid.amg.eigenvalue_ratio', amg_ratio, 10.0_rp)
+       call json_get_or_default(params, 'coarse_grid.amg.cycles', &
+            this%amg_cycles, 2)
+    case default
+       call neko_error('solid_pmg: coarse_grid.type must be modes or amg')
+    end select
 
     if (size(sched) .lt. 1) then
        call neko_error('solid_pmg: pcoarsening_schedule is empty')
@@ -265,7 +298,7 @@ contains
        call neko_error('solid_pmg: smoother and coarse iterations must ' // &
             'be at least 1')
     end if
-    if (this%n_modes .lt. 1) then
+    if (this%coarse_type .eq. 'modes' .and. this%n_modes .lt. 1) then
        call neko_error('solid_pmg: coarse_grid.modes must be at least 1')
     end if
 
@@ -357,17 +390,19 @@ contains
     end do
 
     ! Mode set of the coarsest level
-    associate (lv => this%lvl(this%nlvls - 1), k => this%n_modes)
-      call this%zm%init(lv%dm, k)
-      call this%azm%init(lv%dm, k)
-      call this%wm%init(lv%dm, k)
-      call this%awm%init(lv%dm, k)
-      call this%zt%init(lv%dm, k)
-      allocate(this%E(k, k))
-      if (NEKO_BCKND_DEVICE .eq. 1) then
-         call device_alloc(this%y_d, int(c_sizeof(dummy) * k, c_size_t))
-      end if
-    end associate
+    if (this%coarse_type .eq. 'modes') then
+       associate (lv => this%lvl(this%nlvls - 1), k => this%n_modes)
+         call this%zm%init(lv%dm, k)
+         call this%azm%init(lv%dm, k)
+         call this%wm%init(lv%dm, k)
+         call this%awm%init(lv%dm, k)
+         call this%zt%init(lv%dm, k)
+         allocate(this%E(k, k))
+         if (NEKO_BCKND_DEVICE .eq. 1) then
+            call device_alloc(this%y_d, int(c_sizeof(dummy) * k, c_size_t))
+         end if
+       end associate
+    end if
 
     write(log_buf, '(A,I0,A,*(1X,I0))') 'Coupled pmg     : levels ', &
          this%nlvls, '   orders', Xh%lx - 1, sched
@@ -378,10 +413,18 @@ contains
     write(log_buf, '(A,I0,A,F6.1)') '  coarse grid   : Chebyshev its: ', &
          this%coarse_its, '   eig. ratio: ', this%coarse_ratio
     call neko_log%message(log_buf)
-    write(log_buf, '(A,I0,A,I0,A,I0)') '  coarse modes  : ', this%n_modes, &
-         '   initial sweeps: ', this%initial_sweeps, '   tracking: ', &
-         this%tracking_sweeps
-    call neko_log%message(log_buf)
+    if (this%coarse_type .eq. 'modes') then
+       write(log_buf, '(A,I0,A,I0,A,I0)') '  coarse modes  : ', &
+            this%n_modes, '   initial sweeps: ', this%initial_sweeps, &
+            '   tracking: ', this%tracking_sweeps
+       call neko_log%message(log_buf)
+    else
+       associate (lv => this%lvl(this%nlvls - 1))
+         call this%amg%init(msh, lv%Xh, lv%dm, lv%gs, lv%coef, &
+              lv%bc_projector, lv%tangent, lv%mult, amg_its, amg_ratio, &
+              this%amg_cycles, amg_aggregates)
+       end associate
+    end if
   end subroutine solid_pmg_init
 
   !> Diagonal of the linear elastic stiffness, element-local.
@@ -483,9 +526,9 @@ contains
   end subroutine solid_pmg_set_mass
 
   !> Bring the preconditioner in line with a new linearisation state: the
-  !! displacement gradient of the coarse levels and the projection on the
-  !! mode set. With `track` the largest eigenvalues are estimated again
-  !! and the mode set takes its tracking sweeps.
+  !! displacement gradient of the coarse levels and the solver of the
+  !! coarsest level. With `track` the largest eigenvalues are estimated
+  !! again and the mode set takes its tracking sweeps.
   !! @param dx, dy, dz The displacement of the linearisation state.
   !! @param track Start of a Newton solve.
   subroutine solid_pmg_update(this, dx, dy, dz, track)
@@ -512,19 +555,25 @@ contains
        end associate
     end do
 
-    if (track .or. .not. this%modes_set) then
+    if (track .or. .not. this%coarse_set) then
        do l = 0, this%nlvls - 1
           call this%power(l)
        end do
     end if
 
-    if (.not. this%modes_set) then
+    if (this%coarse_type .eq. 'amg') then
+       call this%amg%update(this%lvl(this%nlvls - 1)%u)
+       this%coarse_set = .true.
+       return
+    end if
+
+    if (.not. this%coarse_set) then
        call this%modes_init()
        call this%modes_apply()
        do s = 1, this%initial_sweeps
           call this%modes_sweep()
        end do
-       this%modes_set = .true.
+       this%coarse_set = .true.
     else
        call this%modes_apply()
        if (track) then
@@ -736,20 +785,36 @@ contains
     end associate
   end subroutine solid_pmg_power
 
-  !> Solve on the coarsest level: projection on the mode set, Chebyshev
-  !! iterations, projection again.
+  !> Solve on the coarsest level. With the mode set: projection on the
+  !! set, Chebyshev iterations, projection again. With the aggregation
+  !! multigrid: Chebyshev iterations, its corrections, Chebyshev iterations.
   subroutine solid_pmg_coarse_solve(this)
     class(solid_pmg_t), intent(inout), target :: this
-    integer :: c, l
+    integer :: c, l, i
 
     l = this%nlvls - 1
     associate (lv => this%lvl(l))
       do c = 1, 3
          call field_rzero(lv%z(c), lv%n)
       end do
-      call this%modes_project()
-      call this%cheby(l, this%coarse_its, .true.)
-      call this%modes_project()
+      if (this%coarse_type .eq. 'modes') then
+         call this%modes_project()
+         call this%cheby(l, this%coarse_its, .true.)
+         call this%modes_project()
+      else
+         call this%cheby(l, this%coarse_its, .true.)
+         do i = 1, this%amg_cycles
+            call this%amg%solve(lv%t, lv%r)
+            do c = 1, 3
+               call field_add2(lv%z(c), lv%t(c), lv%n)
+            end do
+            call this%apply(l, lv%w, lv%t)
+            do c = 1, 3
+               call field_sub2(lv%r(c), lv%w(c), lv%n)
+            end do
+         end do
+         call this%cheby(l, this%coarse_its, .false.)
+      end if
     end associate
   end subroutine solid_pmg_coarse_solve
 
@@ -1134,6 +1199,7 @@ contains
     class(solid_pmg_t), intent(inout) :: this
     integer :: l, c, j
 
+    call this%amg%free()
     call this%zm%free()
     call this%azm%free()
     call this%wm%free()
@@ -1192,7 +1258,7 @@ contains
     nullify(this%msh)
     nullify(this%mat)
     this%nlvls = 0
-    this%modes_set = .false.
+    this%coarse_set = .false.
   end subroutine solid_pmg_free
 
 end module solid_pmg
