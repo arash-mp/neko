@@ -335,7 +335,7 @@ fsi/fsi_manager.lo : fsi/fsi_manager.f90 common/projection_vel.lo common/project
 fsi/fsi_dynamics.lo : fsi/fsi_dynamics.f90 common/time_state.lo config/num_types.lo simulation_components/force_torque.lo common/user_intf.lo fsi/fsi_body_params.lo 
 fsi/fsi_results.lo : fsi/fsi_results.f90 common/utils.lo math/vector.lo io/csv_file.lo io/file.lo common/time_based_controller.lo common/time_state.lo common/json_utils.lo ale/ale_manager.lo fsi/fsi_dynamics.lo config/num_types.lo 
 solid/solid_material.lo : solid/solid_material.f90 config/num_types.lo 
-solid/solid_operators.lo : solid/solid_operators.f90 solid/solid_material.lo sem/coef.lo config/num_types.lo 
+solid/solid_operators.lo : solid/solid_operators.f90 common/utils.lo solid/solid_material.lo sem/coef.lo config/num_types.lo 
 solid/bcknd/device/solid_operators_device.lo : solid/bcknd/device/solid_operators_device.F90 common/utils.lo solid/solid_material.lo sem/coef.lo config/num_types.lo 
 solid/ax_solid.lo : solid/ax_solid.f90 math/bcknd/device/device_math.lo device/device.lo config/neko_config.lo solid/bcknd/device/solid_operators_device.lo solid/solid_operators.lo solid/solid_material.lo common/utils.lo mesh/mesh.lo sem/space.lo sem/coef.lo math/ax.lo config/num_types.lo 
 solid/solid_amg.lo : solid/solid_amg.f90 solid/ax_solid.lo comm/comm.lo config/neko_config.lo common/log.lo common/utils.lo device/device.lo math/bcknd/device/device_math.lo math/vector_math.lo math/field_math.lo math/math.lo bc/vector_bc_projector.lo math/vector.lo field/field.lo sem/coef.lo gs/gather_scatter.lo sem/dofmap.lo sem/space.lo mesh/mesh.lo adt/htable.lo config/num_types.lo 

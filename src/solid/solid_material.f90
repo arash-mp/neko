@@ -34,7 +34,18 @@
 !> Constitutive laws of the solid solver.
 !! @details Pointwise first Piola-Kirchhoff stress and its directional
 !! derivative, both as functions of the displacement gradient
-!! \f$ H = \nabla_0 d \f$.
+!! \f$ H = \nabla_0 d \f$, with \f$ F = I + H \f$, \f$ C = F^T F \f$,
+!! \f$ J = \det F \f$, \f$ I_1 = \mathrm{tr}\, C \f$ and
+!! \f$ I_2 = (I_1^2 - \mathrm{tr}\, C^2) / 2 \f$. The strain energy
+!! densities per reference volume are
+!! - linear: \f$ \mu \, \epsilon : \epsilon + \lambda / 2 \,
+!!   (\mathrm{tr}\, \epsilon)^2 \f$ with \f$ \epsilon = (H + H^T) / 2 \f$,
+!! - St. Venant-Kirchhoff: the same with the Green-Lagrange strain
+!!   \f$ E = (C - I) / 2 \f$ in place of \f$ \epsilon \f$,
+!! - Neo-Hookean: \f$ \mu / 2 \, (I_1 - 3) - \mu \ln J +
+!!   \lambda / 2 \, (\ln J)^2 \f$,
+!! - Mooney-Rivlin: \f$ c_1 (J^{-2/3} I_1 - 3) + c_2 (J^{-4/3} I_2 - 3) +
+!!   \kappa / 2 \, (J - 1)^2 \f$.
 module solid_material
   use num_types, only : rp
   implicit none
@@ -44,6 +55,10 @@ module solid_material
   integer, parameter, public :: SOLID_MATERIAL_LINEAR = 1
   !> St. Venant-Kirchhoff, finite strain.
   integer, parameter, public :: SOLID_MATERIAL_STVK = 2
+  !> Compressible Neo-Hookean, finite strain.
+  integer, parameter, public :: SOLID_MATERIAL_NEO_HOOKEAN = 3
+  !> Mooney-Rivlin with a volumetric penalty, finite strain.
+  integer, parameter, public :: SOLID_MATERIAL_MOONEY_RIVLIN = 4
 
   !> Material parameters.
   type, public :: solid_material_t
@@ -51,10 +66,16 @@ module solid_material
      integer :: law = 0
      !> Density in the reference configuration.
      real(kind=rp) :: rho = 0.0_rp
-     !> First Lame parameter.
+     !> First Lame parameter (of the small strain limit for Mooney-Rivlin).
      real(kind=rp) :: lambda = 0.0_rp
-     !> Shear modulus.
+     !> Shear modulus (of the small strain limit for Mooney-Rivlin).
      real(kind=rp) :: mu = 0.0_rp
+     !> Mooney-Rivlin coefficient of the first invariant.
+     real(kind=rp) :: c1 = 0.0_rp
+     !> Mooney-Rivlin coefficient of the second invariant.
+     real(kind=rp) :: c2 = 0.0_rp
+     !> Mooney-Rivlin bulk modulus.
+     real(kind=rp) :: kappa = 0.0_rp
   end type solid_material_t
 
   public :: solid_material_stress, solid_material_tangent
@@ -69,7 +90,8 @@ contains
     type(solid_material_t), intent(in) :: mat
     real(kind=rp), intent(in) :: H(3, 3)
     real(kind=rp), intent(out) :: P(3, 3)
-    real(kind=rp) :: E(3, 3), S(3, 3), F(3, 3), tr
+    real(kind=rp) :: E(3, 3), S(3, 3), F(3, 3), G(3, 3), C(3, 3), B(3, 3)
+    real(kind=rp) :: tr, J, i1, i2, a1, a2, gv
     integer :: i
 
     if (mat%law .eq. SOLID_MATERIAL_LINEAR) then
@@ -79,11 +101,16 @@ contains
        do i = 1, 3
           P(i, i) = P(i, i) + mat%lambda * tr
        end do
-    else
-       F = H
-       do i = 1, 3
-          F(i, i) = F(i, i) + 1.0_rp
-       end do
+       return
+    end if
+
+    F = H
+    do i = 1, 3
+       F(i, i) = F(i, i) + 1.0_rp
+    end do
+
+    select case (mat%law)
+    case (SOLID_MATERIAL_STVK)
        E = 0.5_rp * (H + transpose(H) + matmul(transpose(H), H))
        tr = E(1, 1) + E(2, 2) + E(3, 3)
        S = 2.0_rp * mat%mu * E
@@ -91,7 +118,23 @@ contains
           S(i, i) = S(i, i) + mat%lambda * tr
        end do
        P = matmul(F, S)
-    end if
+    case (SOLID_MATERIAL_NEO_HOOKEAN)
+       ! P = mu (F - F^{-T}) + lambda ln(J) F^{-T}
+       call inverse(G, J, F)
+       P = mat%mu * F + (mat%lambda * log(J) - mat%mu) * transpose(G)
+    case (SOLID_MATERIAL_MOONEY_RIVLIN)
+       ! P = a1 F + a2 B + g F^{-T}, with B = I1 F - F C = (d I2 / d F) / 2
+       call inverse(G, J, F)
+       C = matmul(transpose(F), F)
+       i1 = C(1, 1) + C(2, 2) + C(3, 3)
+       i2 = 0.5_rp * (i1**2 - sum(C * C))
+       B = i1 * F - matmul(F, C)
+       a1 = 2.0_rp * mat%c1 * J**(-2.0_rp / 3.0_rp)
+       a2 = 2.0_rp * mat%c2 * J**(-4.0_rp / 3.0_rp)
+       gv = -(a1 * i1 + 2.0_rp * a2 * i2) / 3.0_rp + &
+            mat%kappa * J * (J - 1.0_rp)
+       P = a1 * F + a2 * B + gv * transpose(G)
+    end select
   end subroutine solid_material_stress
 
   !> Directional derivative of P at H in the direction dH.
@@ -104,7 +147,9 @@ contains
     real(kind=rp), intent(in) :: H(3, 3)
     real(kind=rp), intent(in) :: dH(3, 3)
     real(kind=rp), intent(out) :: dP(3, 3)
-    real(kind=rp) :: E(3, 3), S(3, 3), F(3, 3), dE(3, 3), dS(3, 3), tr
+    real(kind=rp) :: E(3, 3), S(3, 3), F(3, 3), dE(3, 3), dS(3, 3)
+    real(kind=rp) :: G(3, 3), C(3, 3), B(3, 3), M(3, 3), dC(3, 3), dB(3, 3)
+    real(kind=rp) :: tr, J, i1, i2, a1, a2, gv, th, di1, di2, dg
     integer :: i
 
     if (mat%law .eq. SOLID_MATERIAL_LINEAR) then
@@ -114,11 +159,16 @@ contains
        do i = 1, 3
           dP(i, i) = dP(i, i) + mat%lambda * tr
        end do
-    else
-       F = H
-       do i = 1, 3
-          F(i, i) = F(i, i) + 1.0_rp
-       end do
+       return
+    end if
+
+    F = H
+    do i = 1, 3
+       F(i, i) = F(i, i) + 1.0_rp
+    end do
+
+    select case (mat%law)
+    case (SOLID_MATERIAL_STVK)
        E = 0.5_rp * (H + transpose(H) + matmul(transpose(H), H))
        tr = E(1, 1) + E(2, 2) + E(3, 3)
        S = 2.0_rp * mat%mu * E
@@ -133,7 +183,56 @@ contains
           dS(i, i) = dS(i, i) + mat%lambda * tr
        end do
        dP = matmul(dH, S) + matmul(F, dS)
-    end if
+    case (SOLID_MATERIAL_NEO_HOOKEAN)
+       ! d(F^{-T}) = -(F^{-1} dH F^{-1})^T and d(ln J) = tr(F^{-1} dH)
+       call inverse(G, J, F)
+       M = matmul(G, dH)
+       th = M(1, 1) + M(2, 2) + M(3, 3)
+       dP = mat%mu * dH + mat%lambda * th * transpose(G) + &
+            (mat%mu - mat%lambda * log(J)) * transpose(matmul(M, G))
+    case (SOLID_MATERIAL_MOONEY_RIVLIN)
+       call inverse(G, J, F)
+       C = matmul(transpose(F), F)
+       i1 = C(1, 1) + C(2, 2) + C(3, 3)
+       i2 = 0.5_rp * (i1**2 - sum(C * C))
+       B = i1 * F - matmul(F, C)
+       a1 = 2.0_rp * mat%c1 * J**(-2.0_rp / 3.0_rp)
+       a2 = 2.0_rp * mat%c2 * J**(-4.0_rp / 3.0_rp)
+       gv = -(a1 * i1 + 2.0_rp * a2 * i2) / 3.0_rp + &
+            mat%kappa * J * (J - 1.0_rp)
+       ! Increments: dJ = J th, da1 = -2/3 th a1, da2 = -4/3 th a2
+       M = matmul(G, dH)
+       th = M(1, 1) + M(2, 2) + M(3, 3)
+       di1 = 2.0_rp * sum(F * dH)
+       di2 = 2.0_rp * sum(B * dH)
+       dC = matmul(transpose(F), dH)
+       dC = dC + transpose(dC)
+       dB = di1 * F + i1 * dH - matmul(dH, C) - matmul(F, dC)
+       dg = (2.0_rp * th * a1 * i1 / 3.0_rp - a1 * di1 + &
+            8.0_rp * th * a2 * i2 / 3.0_rp - 2.0_rp * a2 * di2) / 3.0_rp + &
+            mat%kappa * (2.0_rp * J - 1.0_rp) * J * th
+       dP = a1 * (dH - 2.0_rp * th / 3.0_rp * F) + &
+            a2 * (dB - 4.0_rp * th / 3.0_rp * B) + &
+            dg * transpose(G) - gv * transpose(matmul(M, G))
+    end select
   end subroutine solid_material_tangent
+
+  !> Inverse G and determinant J of a 3 x 3 matrix F.
+  pure subroutine inverse(G, J, F)
+    real(kind=rp), intent(out) :: G(3, 3), J
+    real(kind=rp), intent(in) :: F(3, 3)
+
+    G(1, 1) = F(2, 2) * F(3, 3) - F(2, 3) * F(3, 2)
+    G(2, 1) = F(2, 3) * F(3, 1) - F(2, 1) * F(3, 3)
+    G(3, 1) = F(2, 1) * F(3, 2) - F(2, 2) * F(3, 1)
+    G(1, 2) = F(1, 3) * F(3, 2) - F(1, 2) * F(3, 3)
+    G(2, 2) = F(1, 1) * F(3, 3) - F(1, 3) * F(3, 1)
+    G(3, 2) = F(1, 2) * F(3, 1) - F(1, 1) * F(3, 2)
+    G(1, 3) = F(1, 2) * F(2, 3) - F(1, 3) * F(2, 2)
+    G(2, 3) = F(1, 3) * F(2, 1) - F(1, 1) * F(2, 3)
+    G(3, 3) = F(1, 1) * F(2, 2) - F(1, 2) * F(2, 1)
+    J = F(1, 1) * G(1, 1) + F(1, 2) * G(2, 1) + F(1, 3) * G(3, 1)
+    G = G / J
+  end subroutine inverse
 
 end module solid_material

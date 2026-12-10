@@ -41,6 +41,88 @@
 /** Constitutive laws, the SOLID_MATERIAL_* constants of solid_material */
 #define SOLID_MATERIAL_LINEAR 1
 #define SOLID_MATERIAL_STVK 2
+#define SOLID_MATERIAL_NEO_HOOKEAN 3
+#define SOLID_MATERIAL_MOONEY_RIVLIN 4
+
+/**
+ * Product C = A B of 3x3 tensors, stored as M[a + 3*b] = M(a, b), the
+ * layout of the Fortran arrays.
+ */
+template< typename T >
+__inline__ __device__ void solid_matmul(const T * A, const T * B, T * C) {
+  for (int b = 0; b < 3; b++) {
+    for (int a = 0; a < 3; a++) {
+      C[a + 3*b] = A[a] * B[3*b] + A[a + 3] * B[1 + 3*b]
+        + A[a + 6] * B[2 + 3*b];
+    }
+  }
+}
+
+/**
+ * Deformation gradient F = I + H, its inverse G and its determinant
+ */
+template< typename T >
+__inline__ __device__ T solid_deformation(const T * H, T * F, T * G) {
+  for (int c = 0; c < 9; c++) {
+    F[c] = H[c];
+  }
+  F[0] += 1.0;
+  F[4] += 1.0;
+  F[8] += 1.0;
+
+  G[0] = F[4] * F[8] - F[7] * F[5];
+  G[1] = F[7] * F[2] - F[1] * F[8];
+  G[2] = F[1] * F[5] - F[4] * F[2];
+  G[3] = F[6] * F[5] - F[3] * F[8];
+  G[4] = F[0] * F[8] - F[6] * F[2];
+  G[5] = F[3] * F[2] - F[0] * F[5];
+  G[6] = F[3] * F[7] - F[6] * F[4];
+  G[7] = F[6] * F[1] - F[0] * F[7];
+  G[8] = F[0] * F[4] - F[3] * F[1];
+  const T J = F[0] * G[0] + F[3] * G[1] + F[6] * G[2];
+  for (int c = 0; c < 9; c++) {
+    G[c] /= J;
+  }
+  return J;
+}
+
+/**
+ * State of the Mooney-Rivlin law: C = F^T F, B = I1 F - F C and the
+ * factors of P = a1 F + a2 B + g F^{-T}
+ */
+template< typename T >
+__inline__ __device__ void solid_mooney_rivlin_state(const T c1,
+                                                     const T c2,
+                                                     const T kappa,
+                                                     const T J,
+                                                     const T * F,
+                                                     T * C,
+                                                     T * B,
+                                                     T * i1,
+                                                     T * i2,
+                                                     T * a1,
+                                                     T * a2,
+                                                     T * g) {
+  T FC[9];
+  T cc = 0.0;
+  for (int b = 0; b < 3; b++) {
+    for (int a = 0; a < 3; a++) {
+      C[a + 3*b] = F[3*a] * F[3*b] + F[1 + 3*a] * F[1 + 3*b]
+        + F[2 + 3*a] * F[2 + 3*b];
+      cc += C[a + 3*b] * C[a + 3*b];
+    }
+  }
+  *i1 = C[0] + C[4] + C[8];
+  *i2 = 0.5 * ((*i1) * (*i1) - cc);
+  solid_matmul<T>(F, C, FC);
+  for (int c = 0; c < 9; c++) {
+    B[c] = (*i1) * F[c] - FC[c];
+  }
+  const T j23 = cbrt(J * J);
+  *a1 = 2.0 * c1 / j23;
+  *a2 = 2.0 * c2 / (j23 * j23);
+  *g = -((*a1) * (*i1) + 2.0 * (*a2) * (*i2)) / 3.0 + kappa * J * (J - 1.0);
+}
 
 /**
  * First Piola-Kirchhoff stress P(H). A 3x3 tensor M is stored as
@@ -50,6 +132,9 @@ template< typename T >
 __inline__ __device__ void solid_material_stress(const int law,
                                                  const T lambda,
                                                  const T mu,
+                                                 const T c1,
+                                                 const T c2,
+                                                 const T kappa,
                                                  const T * H,
                                                  T * P) {
   if (law == SOLID_MATERIAL_LINEAR) {
@@ -62,6 +147,33 @@ __inline__ __device__ void solid_material_stress(const int law,
     P[0] += lambda * tr;
     P[4] += lambda * tr;
     P[8] += lambda * tr;
+  }
+  else if (law == SOLID_MATERIAL_NEO_HOOKEAN) {
+    /* P = mu (F - F^{-T}) + lambda ln(J) F^{-T} */
+    T F[9];
+    T G[9];
+    const T J = solid_deformation<T>(H, F, G);
+    const T s = lambda * log(J) - mu;
+    for (int b = 0; b < 3; b++) {
+      for (int a = 0; a < 3; a++) {
+        P[a + 3*b] = mu * F[a + 3*b] + s * G[b + 3*a];
+      }
+    }
+  }
+  else if (law == SOLID_MATERIAL_MOONEY_RIVLIN) {
+    T F[9];
+    T G[9];
+    T C[9];
+    T B[9];
+    T i1, i2, a1, a2, g;
+    const T J = solid_deformation<T>(H, F, G);
+    solid_mooney_rivlin_state<T>(c1, c2, kappa, J, F, C, B,
+                                 &i1, &i2, &a1, &a2, &g);
+    for (int b = 0; b < 3; b++) {
+      for (int a = 0; a < 3; a++) {
+        P[a + 3*b] = a1 * F[a + 3*b] + a2 * B[a + 3*b] + g * G[b + 3*a];
+      }
+    }
   }
   else {
     T F[9];
@@ -108,6 +220,9 @@ template< typename T >
 __inline__ __device__ void solid_material_tangent(const int law,
                                                   const T lambda,
                                                   const T mu,
+                                                  const T c1,
+                                                  const T c2,
+                                                  const T kappa,
                                                   const T * H,
                                                   const T * dH,
                                                   T * dP) {
@@ -121,6 +236,72 @@ __inline__ __device__ void solid_material_tangent(const int law,
     dP[0] += lambda * tr;
     dP[4] += lambda * tr;
     dP[8] += lambda * tr;
+  }
+  else if (law == SOLID_MATERIAL_NEO_HOOKEAN) {
+    /* d(F^{-T}) = -(F^{-1} dH F^{-1})^T and d(ln J) = tr(F^{-1} dH) */
+    T F[9];
+    T G[9];
+    T M[9];
+    T MG[9];
+    const T J = solid_deformation<T>(H, F, G);
+    solid_matmul<T>(G, dH, M);
+    solid_matmul<T>(M, G, MG);
+    const T th = lambda * (M[0] + M[4] + M[8]);
+    const T s = mu - lambda * log(J);
+    for (int b = 0; b < 3; b++) {
+      for (int a = 0; a < 3; a++) {
+        dP[a + 3*b] = mu * dH[a + 3*b] + th * G[b + 3*a] + s * MG[b + 3*a];
+      }
+    }
+  }
+  else if (law == SOLID_MATERIAL_MOONEY_RIVLIN) {
+    T F[9];
+    T G[9];
+    T C[9];
+    T B[9];
+    T M[9];
+    T MG[9];
+    T dHC[9];
+    T dC[9];
+    T FdC[9];
+    T i1, i2, a1, a2, g;
+    const T J = solid_deformation<T>(H, F, G);
+    solid_mooney_rivlin_state<T>(c1, c2, kappa, J, F, C, B,
+                                 &i1, &i2, &a1, &a2, &g);
+    /* Increments: dJ = J th, da1 = -2/3 th a1, da2 = -4/3 th a2 */
+    solid_matmul<T>(G, dH, M);
+    solid_matmul<T>(M, G, MG);
+    const T th = M[0] + M[4] + M[8];
+    T di1 = 0.0;
+    T di2 = 0.0;
+    for (int c = 0; c < 9; c++) {
+      di1 += 2.0 * F[c] * dH[c];
+      di2 += 2.0 * B[c] * dH[c];
+    }
+    /* dC = F^T dH + dH^T F */
+    for (int b = 0; b < 3; b++) {
+      for (int a = 0; a < 3; a++) {
+        T ftdh = 0.0;
+        for (int c = 0; c < 3; c++) {
+          ftdh += F[c + 3*a] * dH[c + 3*b] + dH[c + 3*a] * F[c + 3*b];
+        }
+        dC[a + 3*b] = ftdh;
+      }
+    }
+    solid_matmul<T>(dH, C, dHC);
+    solid_matmul<T>(F, dC, FdC);
+    const T dg = (2.0 * th * a1 * i1 / 3.0 - a1 * di1
+                  + 8.0 * th * a2 * i2 / 3.0 - 2.0 * a2 * di2) / 3.0
+      + kappa * (2.0 * J - 1.0) * J * th;
+    for (int b = 0; b < 3; b++) {
+      for (int a = 0; a < 3; a++) {
+        const int c = a + 3*b;
+        const T dB = di1 * F[c] + i1 * dH[c] - dHC[c] - FdC[c];
+        dP[c] = a1 * (dH[c] - 2.0 * th / 3.0 * F[c])
+          + a2 * (dB - 4.0 * th / 3.0 * B[c])
+          + dg * G[b + 3*a] - g * MG[b + 3*a];
+      }
+    }
   }
   else {
     T F[9];
@@ -216,7 +397,10 @@ __global__ void __launch_bounds__(LX*LX,3)
                                  const T * __restrict__ weight3,
                                  const int law,
                                  const T lambda,
-                                 const T mu) {
+                                 const T mu,
+                                 const T c1,
+                                 const T c2,
+                                 const T kappa) {
 
   __shared__ T shdx[LX * LX];
 
@@ -354,14 +538,14 @@ __global__ void __launch_bounds__(LX*LX,3)
       for (int c = 0; c < 9; c++) {
         H[c] = h[c + 9*(ijk+ele)];
       }
-      solid_material_tangent<T>(law, lambda, mu, H, G, P);
+      solid_material_tangent<T>(law, lambda, mu, c1, c2, kappa, H, G, P);
     }
     else {
 #pragma unroll
       for (int c = 0; c < 9; c++) {
         h[c + 9*(ijk+ele)] = G[c];
       }
-      solid_material_stress<T>(law, lambda, mu, G, P);
+      solid_material_stress<T>(law, lambda, mu, c1, c2, kappa, G, P);
     }
 
     /* Stress contracted with the (Jacobian-weighted) inverse metrics */

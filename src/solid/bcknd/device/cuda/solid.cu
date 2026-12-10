@@ -51,6 +51,7 @@ extern "C" {
                                  void *dtdx, void *dtdy, void *dtdz,
                                  void *jacinv, void *w3,
                                  int *law, real *lambda, real *mu,
+                                 real *c1, real *c2, real *kappa,
                                  int *nelv, int *lx) {
 
     const dim3 nthrds((*lx), (*lx), 1);
@@ -66,7 +67,8 @@ extern "C" {
        (real *) drdx, (real *) drdy, (real *) drdz,              \
        (real *) dsdx, (real *) dsdy, (real *) dsdz,              \
        (real *) dtdx, (real *) dtdy, (real *) dtdz,              \
-       (real *) jacinv, (real *) w3, *law, *lambda, *mu);  \
+       (real *) jacinv, (real *) w3, *law, *lambda, *mu,   \
+       *c1, *c2, *kappa);                                   \
       CUDA_CHECK(cudaGetLastError());                             \
       break
 
@@ -105,6 +107,7 @@ extern "C" {
                                  void *dtdx, void *dtdy, void *dtdz,
                                  void *jacinv, void *w3,
                                  int *law, real *lambda, real *mu,
+                                 real *c1, real *c2, real *kappa,
                                  int *nelv, int *lx) {
 
     const dim3 nthrds((*lx), (*lx), 1);
@@ -120,7 +123,8 @@ extern "C" {
        (real *) drdx, (real *) drdy, (real *) drdz,              \
        (real *) dsdx, (real *) dsdy, (real *) dsdz,              \
        (real *) dtdx, (real *) dtdy, (real *) dtdz,              \
-       (real *) jacinv, (real *) w3, *law, *lambda, *mu);  \
+       (real *) jacinv, (real *) w3, *law, *lambda, *mu,   \
+       *c1, *c2, *kappa);                                   \
       CUDA_CHECK(cudaGetLastError());                             \
       break
 

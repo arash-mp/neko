@@ -38,7 +38,9 @@ module solid_operators
   use num_types, only : rp
   use coefs, only : coef_t
   use solid_material, only : solid_material_t, solid_material_stress, &
-       SOLID_MATERIAL_LINEAR
+       solid_material_tangent, SOLID_MATERIAL_LINEAR, SOLID_MATERIAL_STVK, &
+       SOLID_MATERIAL_NEO_HOOKEAN, SOLID_MATERIAL_MOONEY_RIVLIN
+  use utils, only : neko_error
   implicit none
   private
 
@@ -68,6 +70,13 @@ contains
     do e = 1, coef%msh%nelv
        call element_gradient(H(:, :, :, :, :, e), dx(:, :, :, e), &
             dy(:, :, :, e), dz(:, :, :, e), coef, e)
+       if (mat%law .eq. SOLID_MATERIAL_NEO_HOOKEAN .or. &
+            mat%law .eq. SOLID_MATERIAL_MOONEY_RIVLIN) then
+          if (element_min_det(H(:, :, :, :, :, e), coef%Xh%lx**3) .le. &
+               0.0_rp) then
+             call neko_error('solid: det(F) <= 0, an element is inverted')
+          end if
+       end if
        do k = 1, coef%Xh%lx
           do j = 1, coef%Xh%lx
              do i = 1, coef%Xh%lx
@@ -116,7 +125,8 @@ contains
             coef%Xh%dx, lx)
        call element_derivatives(g(:, :, :, :, 3), w(:, :, :, e), &
             coef%Xh%dx, lx)
-       if (mat%law .eq. SOLID_MATERIAL_LINEAR) then
+       select case (mat%law)
+       case (SOLID_MATERIAL_LINEAR)
           call element_tangent_linear(t, g, mat%lambda, mat%mu, &
                coef%drdx(:, :, :, e), coef%drdy(:, :, :, e), &
                coef%drdz(:, :, :, e), coef%dsdx(:, :, :, e), &
@@ -124,7 +134,7 @@ contains
                coef%dtdx(:, :, :, e), coef%dtdy(:, :, :, e), &
                coef%dtdz(:, :, :, e), coef%jacinv(:, :, :, e), &
                coef%Xh%w3, lx**3)
-       else
+       case (SOLID_MATERIAL_STVK)
           call element_tangent_stvk(t, g, H(:, :, :, :, :, e), mat%lambda, &
                mat%mu, coef%drdx(:, :, :, e), coef%drdy(:, :, :, e), &
                coef%drdz(:, :, :, e), coef%dsdx(:, :, :, e), &
@@ -132,7 +142,15 @@ contains
                coef%dtdx(:, :, :, e), coef%dtdy(:, :, :, e), &
                coef%dtdz(:, :, :, e), coef%jacinv(:, :, :, e), &
                coef%Xh%w3, lx**3)
-       end if
+       case default
+          call element_tangent_material(t, g, H(:, :, :, :, :, e), mat, &
+               coef%drdx(:, :, :, e), coef%drdy(:, :, :, e), &
+               coef%drdz(:, :, :, e), coef%dsdx(:, :, :, e), &
+               coef%dsdy(:, :, :, e), coef%dsdz(:, :, :, e), &
+               coef%dtdx(:, :, :, e), coef%dtdy(:, :, :, e), &
+               coef%dtdz(:, :, :, e), coef%jacinv(:, :, :, e), &
+               coef%Xh%w3, lx**3)
+       end select
        call element_derivatives_transpose(au(:, :, :, e), &
             t(:, :, :, :, 1), Dt, lx)
        call element_derivatives_transpose(av(:, :, :, e), &
@@ -387,6 +405,63 @@ contains
        t(q, 3, 3) = w3(q) * (p13 * tx(q) + p23 * ty(q) + p33 * tz(q))
     end do
   end subroutine element_tangent_linear
+
+  !> Tangent of any material at the n nodes of one element, with the
+  !! pointwise `solid_material_tangent`, see `element_tangent_stvk` for
+  !! the arguments.
+  pure subroutine element_tangent_material(t, g, H, mat, rx, ry, rz, &
+       sx, sy, sz, tx, ty, tz, jacinv, w3, n)
+    integer, intent(in) :: n
+    real(kind=rp), intent(out) :: t(n, 3, 3)
+    real(kind=rp), intent(in) :: g(n, 3, 3)
+    real(kind=rp), intent(in) :: H(3, 3, n)
+    type(solid_material_t), intent(in) :: mat
+    real(kind=rp), intent(in), dimension(n) :: rx, ry, rz, sx, sy, sz, &
+         tx, ty, tz, jacinv, w3
+    real(kind=rp) :: d(3, 3), p(3, 3)
+    integer :: q, a
+
+    do q = 1, n
+       ! Gradient of the increment, d(a, j) = d u_a / d X_j
+       do a = 1, 3
+          d(a, 1) = (g(q, 1, a) * rx(q) + g(q, 2, a) * sx(q) + &
+               g(q, 3, a) * tx(q)) * jacinv(q)
+          d(a, 2) = (g(q, 1, a) * ry(q) + g(q, 2, a) * sy(q) + &
+               g(q, 3, a) * ty(q)) * jacinv(q)
+          d(a, 3) = (g(q, 1, a) * rz(q) + g(q, 2, a) * sz(q) + &
+               g(q, 3, a) * tz(q)) * jacinv(q)
+       end do
+       call solid_material_tangent(mat, H(:, :, q), d, p)
+       ! Fluxes along r, s, t
+       do a = 1, 3
+          t(q, 1, a) = w3(q) * (p(a, 1) * rx(q) + p(a, 2) * ry(q) + &
+               p(a, 3) * rz(q))
+          t(q, 2, a) = w3(q) * (p(a, 1) * sx(q) + p(a, 2) * sy(q) + &
+               p(a, 3) * sz(q))
+          t(q, 3, a) = w3(q) * (p(a, 1) * tx(q) + p(a, 2) * ty(q) + &
+               p(a, 3) * tz(q))
+       end do
+    end do
+  end subroutine element_tangent_material
+
+  !> Smallest determinant of the deformation gradient F = I + H at the n
+  !! nodes of one element.
+  pure function element_min_det(H, n) result(det)
+    integer, intent(in) :: n
+    real(kind=rp), intent(in) :: H(3, 3, n)
+    real(kind=rp) :: det, f11, f22, f33
+    integer :: q
+
+    det = huge(0.0_rp)
+    do q = 1, n
+       f11 = H(1, 1, q) + 1.0_rp
+       f22 = H(2, 2, q) + 1.0_rp
+       f33 = H(3, 3, q) + 1.0_rp
+       det = min(det, f11 * (f22 * f33 - H(2, 3, q) * H(3, 2, q)) - &
+            H(1, 2, q) * (H(2, 1, q) * f33 - H(2, 3, q) * H(3, 1, q)) + &
+            H(1, 3, q) * (H(2, 1, q) * H(3, 2, q) - f22 * H(3, 1, q)))
+    end do
+  end function element_min_det
 
   !> Gradient of a vector field in one element,
   !! G(a, j) = d u_a / d X_j.

@@ -70,7 +70,8 @@ module solid
   use mpi_f08, only : MPI_Allreduce, MPI_IN_PLACE, MPI_MIN, MPI_MAX, &
        MPI_INTEGER, MPI_SUM
   use solid_material, only : solid_material_t, SOLID_MATERIAL_LINEAR, &
-       SOLID_MATERIAL_STVK
+       SOLID_MATERIAL_STVK, SOLID_MATERIAL_NEO_HOOKEAN, &
+       SOLID_MATERIAL_MOONEY_RIVLIN
   use solid_operators, only : solid_internal_force
   use solid_operators_device, only : device_solid_internal_force
   use ax_solid, only : ax_solid_t
@@ -305,19 +306,33 @@ contains
 
     ! Material
     call json_get(params, 'material.type', str)
+    call json_get(params, 'material.density', this%mat%rho)
     select case (trim(str))
     case ('linear')
        this%mat%law = SOLID_MATERIAL_LINEAR
     case ('stvk')
        this%mat%law = SOLID_MATERIAL_STVK
+    case ('neo_hookean')
+       this%mat%law = SOLID_MATERIAL_NEO_HOOKEAN
+    case ('mooney_rivlin')
+       this%mat%law = SOLID_MATERIAL_MOONEY_RIVLIN
     case default
-       call neko_error("solid: material.type must be 'linear' or 'stvk'")
+       call neko_error("solid: material.type must be 'linear', 'stvk', " // &
+            "'neo_hookean' or 'mooney_rivlin'")
     end select
-    call json_get(params, 'material.density', this%mat%rho)
-    call json_get(params, 'material.young_modulus', E)
-    call json_get(params, 'material.poisson_ratio', nu)
-    this%mat%mu = E / (2.0_rp * (1.0_rp + nu))
-    this%mat%lambda = E * nu / ((1.0_rp + nu) * (1.0_rp - 2.0_rp * nu))
+    if (this%mat%law .eq. SOLID_MATERIAL_MOONEY_RIVLIN) then
+       call json_get(params, 'material.c1', this%mat%c1)
+       call json_get(params, 'material.c2', this%mat%c2)
+       call json_get(params, 'material.bulk_modulus', this%mat%kappa)
+       ! Lame parameters of the small strain limit
+       this%mat%mu = 2.0_rp * (this%mat%c1 + this%mat%c2)
+       this%mat%lambda = this%mat%kappa - 2.0_rp * this%mat%mu / 3.0_rp
+    else
+       call json_get(params, 'material.young_modulus', E)
+       call json_get(params, 'material.poisson_ratio', nu)
+       this%mat%mu = E / (2.0_rp * (1.0_rp + nu))
+       this%mat%lambda = E * nu / ((1.0_rp + nu) * (1.0_rp - 2.0_rp * nu))
+    end if
 
     material = trim(str)
 
@@ -500,6 +515,11 @@ contains
     write(log_buf, '(A,ES13.6,A,ES13.6,A,ES13.6)') 'rho             : ', &
          this%mat%rho, '  lambda: ', this%mat%lambda, '  mu: ', this%mat%mu
     call neko_log%message(log_buf)
+    if (this%mat%law .eq. SOLID_MATERIAL_MOONEY_RIVLIN) then
+       write(log_buf, '(A,ES13.6,A,ES13.6,A,ES13.6)') 'c1              : ', &
+            this%mat%c1, '  c2: ', this%mat%c2, '  kappa: ', this%mat%kappa
+       call neko_log%message(log_buf)
+    end if
     write(log_buf, '(A,I0,A,I0)') 'Elements        : ', &
          this%msh%glb_nelv, '   lx: ', lx
     call neko_log%message(log_buf)

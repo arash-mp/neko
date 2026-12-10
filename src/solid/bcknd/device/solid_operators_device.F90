@@ -52,7 +52,7 @@ module solid_operators_device
      subroutine hip_solid_internal_force(fu_d, fv_d, fw_d, h_d, u_d, v_d, w_d, &
           dx_d, drdx_d, drdy_d, drdz_d, dsdx_d, dsdy_d, dsdz_d, &
           dtdx_d, dtdy_d, dtdz_d, jacinv_d, w3_d, law, lambda, mu, &
-          nelv, lx) bind(c, name = 'hip_solid_internal_force')
+          c1, c2, kappa, nelv, lx) bind(c, name = 'hip_solid_internal_force')
        use, intrinsic :: iso_c_binding, only : c_ptr, c_int
        import c_rp
        type(c_ptr), value :: fu_d, fv_d, fw_d, h_d, u_d, v_d, w_d
@@ -61,13 +61,13 @@ module solid_operators_device
        type(c_ptr), value :: dtdx_d, dtdy_d, dtdz_d
        type(c_ptr), value :: jacinv_d, w3_d
        integer(c_int) :: law, nelv, lx
-       real(c_rp) :: lambda, mu
+       real(c_rp) :: lambda, mu, c1, c2, kappa
      end subroutine hip_solid_internal_force
 
      subroutine hip_solid_tangent_apply(fu_d, fv_d, fw_d, h_d, u_d, v_d, w_d, &
           dx_d, drdx_d, drdy_d, drdz_d, dsdx_d, dsdy_d, dsdz_d, &
           dtdx_d, dtdy_d, dtdz_d, jacinv_d, w3_d, law, lambda, mu, &
-          nelv, lx) bind(c, name = 'hip_solid_tangent_apply')
+          c1, c2, kappa, nelv, lx) bind(c, name = 'hip_solid_tangent_apply')
        use, intrinsic :: iso_c_binding, only : c_ptr, c_int
        import c_rp
        type(c_ptr), value :: fu_d, fv_d, fw_d, h_d, u_d, v_d, w_d
@@ -76,7 +76,7 @@ module solid_operators_device
        type(c_ptr), value :: dtdx_d, dtdy_d, dtdz_d
        type(c_ptr), value :: jacinv_d, w3_d
        integer(c_int) :: law, nelv, lx
-       real(c_rp) :: lambda, mu
+       real(c_rp) :: lambda, mu, c1, c2, kappa
      end subroutine hip_solid_tangent_apply
   end interface
   interface
@@ -110,7 +110,7 @@ module solid_operators_device
      subroutine cuda_solid_internal_force(fu_d, fv_d, fw_d, h_d, u_d, v_d, w_d, &
           dx_d, drdx_d, drdy_d, drdz_d, dsdx_d, dsdy_d, dsdz_d, &
           dtdx_d, dtdy_d, dtdz_d, jacinv_d, w3_d, law, lambda, mu, &
-          nelv, lx) bind(c, name = 'cuda_solid_internal_force')
+          c1, c2, kappa, nelv, lx) bind(c, name = 'cuda_solid_internal_force')
        use, intrinsic :: iso_c_binding, only : c_ptr, c_int
        import c_rp
        type(c_ptr), value :: fu_d, fv_d, fw_d, h_d, u_d, v_d, w_d
@@ -119,13 +119,13 @@ module solid_operators_device
        type(c_ptr), value :: dtdx_d, dtdy_d, dtdz_d
        type(c_ptr), value :: jacinv_d, w3_d
        integer(c_int) :: law, nelv, lx
-       real(c_rp) :: lambda, mu
+       real(c_rp) :: lambda, mu, c1, c2, kappa
      end subroutine cuda_solid_internal_force
 
      subroutine cuda_solid_tangent_apply(fu_d, fv_d, fw_d, h_d, u_d, v_d, w_d, &
           dx_d, drdx_d, drdy_d, drdz_d, dsdx_d, dsdy_d, dsdz_d, &
           dtdx_d, dtdy_d, dtdz_d, jacinv_d, w3_d, law, lambda, mu, &
-          nelv, lx) bind(c, name = 'cuda_solid_tangent_apply')
+          c1, c2, kappa, nelv, lx) bind(c, name = 'cuda_solid_tangent_apply')
        use, intrinsic :: iso_c_binding, only : c_ptr, c_int
        import c_rp
        type(c_ptr), value :: fu_d, fv_d, fw_d, h_d, u_d, v_d, w_d
@@ -134,7 +134,7 @@ module solid_operators_device
        type(c_ptr), value :: dtdx_d, dtdy_d, dtdz_d
        type(c_ptr), value :: jacinv_d, w3_d
        integer(c_int) :: law, nelv, lx
-       real(c_rp) :: lambda, mu
+       real(c_rp) :: lambda, mu, c1, c2, kappa
      end subroutine cuda_solid_tangent_apply
   end interface
 
@@ -190,14 +190,14 @@ contains
          coef%dsdx_d, coef%dsdy_d, coef%dsdz_d, &
          coef%dtdx_d, coef%dtdy_d, coef%dtdz_d, &
          coef%jacinv_d, coef%Xh%w3_d, mat%law, mat%lambda, mat%mu, &
-         coef%msh%nelv, coef%Xh%lx)
+         mat%c1, mat%c2, mat%kappa, coef%msh%nelv, coef%Xh%lx)
 #elif HAVE_CUDA
     call cuda_solid_internal_force(fx_d, fy_d, fz_d, h_d, u_d, v_d, w_d, &
          coef%Xh%dx_d, coef%drdx_d, coef%drdy_d, coef%drdz_d, &
          coef%dsdx_d, coef%dsdy_d, coef%dsdz_d, &
          coef%dtdx_d, coef%dtdy_d, coef%dtdz_d, &
          coef%jacinv_d, coef%Xh%w3_d, mat%law, mat%lambda, mat%mu, &
-         coef%msh%nelv, coef%Xh%lx)
+         mat%c1, mat%c2, mat%kappa, coef%msh%nelv, coef%Xh%lx)
 #else
     call neko_error('solid: the device backend must be CUDA or HIP')
 #endif
@@ -224,14 +224,14 @@ contains
          coef%dsdx_d, coef%dsdy_d, coef%dsdz_d, &
          coef%dtdx_d, coef%dtdy_d, coef%dtdz_d, &
          coef%jacinv_d, coef%Xh%w3_d, mat%law, mat%lambda, mat%mu, &
-         coef%msh%nelv, coef%Xh%lx)
+         mat%c1, mat%c2, mat%kappa, coef%msh%nelv, coef%Xh%lx)
 #elif HAVE_CUDA
     call cuda_solid_tangent_apply(au_d, av_d, aw_d, h_d, u_d, v_d, w_d, &
          coef%Xh%dx_d, coef%drdx_d, coef%drdy_d, coef%drdz_d, &
          coef%dsdx_d, coef%dsdy_d, coef%dsdz_d, &
          coef%dtdx_d, coef%dtdy_d, coef%dtdz_d, &
          coef%jacinv_d, coef%Xh%w3_d, mat%law, mat%lambda, mat%mu, &
-         coef%msh%nelv, coef%Xh%lx)
+         mat%c1, mat%c2, mat%kappa, coef%msh%nelv, coef%Xh%lx)
 #else
     call neko_error('solid: the device backend must be CUDA or HIP')
 #endif
