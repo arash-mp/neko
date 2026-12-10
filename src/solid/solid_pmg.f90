@@ -65,7 +65,10 @@ module solid_pmg
   use bc_list, only : bc_list_t
   use vector_bc_projector, only : segregated_vector_bc_projector_t
   use interpolation, only : interpolator_t
-  use math, only : glsc3, glmin, glmax, pi
+  use math, only : vlsc3, glmin, glmax, pi
+  use comm, only : NEKO_COMM, MPI_REAL_PRECISION
+  use mpi_f08, only : MPI_Allreduce, MPI_IN_PLACE, MPI_SUM, &
+       MPI_DOUBLE_PRECISION
   use field_math, only : field_rzero, field_copy, field_cmult, field_add2, &
        field_sub2, field_add2s2, field_col3, field_addcol3s2, field_invcol1
   use utils, only : neko_error
@@ -73,7 +76,7 @@ module solid_pmg
   use neko_config, only : NEKO_BCKND_DEVICE
   use device, only : device_map, device_unmap, device_alloc, device_free, &
        device_memcpy, HOST_TO_DEVICE
-  use device_math, only : device_rzero, device_glsc3, device_glsc3_many, &
+  use device_math, only : device_rzero, device_vlsc3, device_glsc3_many, &
        device_add2s2_many
   use, intrinsic :: iso_c_binding, only : c_ptr, c_null_ptr, c_associated, &
        c_loc, c_sizeof, c_size_t
@@ -668,16 +671,19 @@ contains
     real(kind=rp) :: res
     integer :: c
 
+    ! Local sums of the three components, then one global sum
     res = 0.0_rp
     associate (lv => this%lvl(l))
       do c = 1, 3
          if (NEKO_BCKND_DEVICE .eq. 1) then
-            res = res + device_glsc3(a(c)%x_d, b(c)%x_d, weight%x_d, lv%n)
+            res = res + device_vlsc3(a(c)%x_d, b(c)%x_d, weight%x_d, lv%n)
          else
-            res = res + glsc3(a(c)%x, b(c)%x, weight%x, lv%n)
+            res = res + vlsc3(a(c)%x, b(c)%x, weight%x, lv%n)
          end if
       end do
     end associate
+    call MPI_Allreduce(MPI_IN_PLACE, res, 1, MPI_REAL_PRECISION, MPI_SUM, &
+         NEKO_COMM)
   end function solid_pmg_dot
 
   !> Chebyshev iterations on a level, accelerated by the diagonal.
@@ -854,10 +860,15 @@ contains
           h = h + real(hc, dp)
        else
           do j = 1, this%n_modes
-             h(j) = h(j) + real(glsc3(v(c)%x, set%f(c, j)%x, weight%x, n), dp)
+             h(j) = h(j) + real(vlsc3(v(c)%x, set%f(c, j)%x, weight%x, n), dp)
           end do
        end if
     end do
+    ! On the host the sums above are local: one global sum for all modes
+    if (NEKO_BCKND_DEVICE .ne. 1) then
+       call MPI_Allreduce(MPI_IN_PLACE, h, this%n_modes, &
+            MPI_DOUBLE_PRECISION, MPI_SUM, NEKO_COMM)
+    end if
   end subroutine solid_pmg_set_dot
 
   !> y = y + sum_j a(j) set(j).

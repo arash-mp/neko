@@ -54,7 +54,7 @@ module solid
   use bc_list, only : bc_list_t
   use vector_bc_projector, only : segregated_vector_bc_projector_t
   use precon, only : pc_t, precon_factory
-  use math, only : glsc3, rzero, cfill
+  use math, only : vlsc3, rzero, cfill
   use field_math, only : field_rzero, field_copy, field_cmult, field_cmult2, &
        field_add2, field_add3, field_sub2, field_sub3, field_add2s1, &
        field_add2s2, field_add3s2, field_addcol3
@@ -702,17 +702,8 @@ contains
     class(solid_t), intent(inout) :: this
     type(field_t), intent(in) :: a(3)
     real(kind=rp) :: nrm
-    integer :: n
 
-    n = this%dm%size()
-    if (NEKO_BCKND_DEVICE .eq. 1) then
-       nrm = this%proj_dot(a, a)
-    else
-       nrm = glsc3(a(1)%x, a(1)%x, this%coef%mult, n) + &
-            glsc3(a(2)%x, a(2)%x, this%coef%mult, n) + &
-            glsc3(a(3)%x, a(3)%x, this%coef%mult, n)
-    end if
-    nrm = sqrt(nrm / this%coef%volume)
+    nrm = sqrt(this%proj_dot(a, a) / this%coef%volume)
   end function solid_norm
 
   !> Inner product of two vector fields, each node counted once. On a
@@ -731,9 +722,12 @@ contains
             b(1)%x_d, b(2)%x_d, b(3)%x_d, n)
        res = device_glsc2(this%work%x_d, this%coef%mult_d, n)
     else
-       res = glsc3(a(1)%x, b(1)%x, this%coef%mult, n) + &
-            glsc3(a(2)%x, b(2)%x, this%coef%mult, n) + &
-            glsc3(a(3)%x, b(3)%x, this%coef%mult, n)
+       ! Local sums of the three components, then one global sum
+       res = vlsc3(a(1)%x, b(1)%x, this%coef%mult, n) + &
+            vlsc3(a(2)%x, b(2)%x, this%coef%mult, n) + &
+            vlsc3(a(3)%x, b(3)%x, this%coef%mult, n)
+       call MPI_Allreduce(MPI_IN_PLACE, res, 1, MPI_REAL_PRECISION, &
+            MPI_SUM, NEKO_COMM)
     end if
   end function solid_proj_dot
 
