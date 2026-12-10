@@ -72,9 +72,12 @@ module ale_mesh_extension
   use comm, only : NEKO_COMM, MPI_REAL_PRECISION
   use mpi_f08, only : MPI_Allreduce, MPI_SUM, MPI_IN_PLACE
   use neko_config, only : NEKO_BCKND_DEVICE, NEKO_BCKND_CUDA, NEKO_BCKND_HIP
-  use device, only : glb_cmd_queue
+  use device, only : glb_cmd_queue, device_alloc, device_free, device_memcpy, &
+       HOST_TO_DEVICE
   use device_math, only : device_masked_copy_0, device_glsc3, device_copy, &
-       device_cmult
+       device_cmult, device_glsc3_many, device_add2s2_many
+  use, intrinsic :: iso_c_binding, only : c_ptr, c_null_ptr, c_associated, &
+       c_sizeof, c_size_t, c_loc
   use device_zero_dirichlet, only : device_zero_dirichlet_apply_scalar
   use profiler, only : profiler_start_region, profiler_end_region
   implicit none
@@ -123,6 +126,13 @@ module ale_mesh_extension
      type(field_t), allocatable :: proj_x(:, :), proj_b(:, :)
      type(field_t) :: proj_xbar(3)
      integer :: proj_m = 0
+     !> Device pointers of proj_x and proj_b, (vector, component), their
+     !! copies on the device, one array per component, and the coefficients
+     !! of a combination of the vectors on the device (`elasticity`).
+     type(c_ptr), allocatable :: proj_x_d(:, :), proj_b_d(:, :)
+     type(c_ptr) :: proj_x_d_d(3) = c_null_ptr
+     type(c_ptr) :: proj_b_d_d(3) = c_null_ptr
+     type(c_ptr) :: proj_alpha_d = c_null_ptr
    contains
      procedure, pass(this) :: init => ale_mesh_extension_init
      procedure, pass(this) :: update_geometry => &
@@ -138,6 +148,10 @@ module ale_mesh_extension
      procedure, pass(this), private :: elasticity_proj_orthonormalize => &
           ale_mesh_extension_elasticity_proj_orthonormalize
      procedure, pass(this), private :: dot => ale_mesh_extension_dot
+     procedure, pass(this), private :: proj_dots => &
+          ale_mesh_extension_proj_dots
+     procedure, pass(this), private :: proj_axpy => &
+          ale_mesh_extension_proj_axpy
   end type ale_mesh_extension_t
 
 contains
@@ -154,6 +168,9 @@ contains
     type(json_file) :: solver_params, precon_params
     character(len=:), allocatable :: precon_type, equation, solver_type
     integer :: i, j, n
+    integer(c_size_t) :: ptr_size
+    type(c_ptr) :: ptr
+    real(kind=rp) :: dummy
 
     if (NEKO_BCKND_DEVICE .eq. 1 .and. NEKO_BCKND_CUDA .eq. 0 .and. &
          NEKO_BCKND_HIP .eq. 0) then
@@ -229,6 +246,27 @@ contains
           end do
        end do
        this%proj_m = 0
+       if (NEKO_BCKND_DEVICE .eq. 1 .and. this%proj_size .gt. 0) then
+          allocate(this%proj_x_d(this%proj_size, 3))
+          allocate(this%proj_b_d(this%proj_size, 3))
+          ptr_size = c_sizeof(c_null_ptr) * this%proj_size
+          do i = 1, 3
+             do j = 1, this%proj_size
+                this%proj_x_d(j, i) = this%proj_x(i, j)%x_d
+                this%proj_b_d(j, i) = this%proj_b(i, j)%x_d
+             end do
+             call device_alloc(this%proj_x_d_d(i), ptr_size)
+             ptr = c_loc(this%proj_x_d(1, i))
+             call device_memcpy(ptr, this%proj_x_d_d(i), ptr_size, &
+                  HOST_TO_DEVICE, sync = .true.)
+             call device_alloc(this%proj_b_d_d(i), ptr_size)
+             ptr = c_loc(this%proj_b_d(1, i))
+             call device_memcpy(ptr, this%proj_b_d_d(i), ptr_size, &
+                  HOST_TO_DEVICE, sync = .true.)
+          end do
+          call device_alloc(this%proj_alpha_d, &
+               int(c_sizeof(dummy) * this%proj_size, c_size_t))
+       end if
     end if
     call this%ksp%set_pc(this%pc)
   end subroutine ale_mesh_extension_init
@@ -388,8 +426,8 @@ contains
     class(ale_mesh_extension_t), intent(inout) :: this
     type(field_t), intent(inout) :: wx, wy, wz
     type(ksp_monitor_t) :: mon(3)
-    real(kind=rp) :: alpha, rnorm
-    integer :: i, c, n
+    real(kind=rp) :: alpha(this%proj_size), rnorm
+    integer :: c, n
 
     n = this%coef%dof%size()
     associate (r => this%el_rhs, x => this%el_corr, xbar => this%proj_xbar)
@@ -408,13 +446,17 @@ contains
       do c = 1, 3
          call field_rzero(xbar(c), n)
       end do
-      do i = 1, this%proj_m
-         alpha = this%dot(this%proj_x(:, i), r)
-         do c = 1, 3
-            call field_add2s2(xbar(c), this%proj_x(c, i), alpha, n)
-            call field_add2s2(r(c), this%proj_b(c, i), -alpha, n)
-         end do
-      end do
+      ! The vectors are orthonormal in the operator, so all coefficients
+      ! come from the right-hand side as it is
+      if (this%proj_m .gt. 0) then
+         call this%proj_dots(alpha, this%proj_x, this%proj_x_d_d, r, &
+              this%proj_m)
+         call this%proj_axpy(xbar, this%proj_x, this%proj_x_d_d, alpha, &
+              this%proj_m)
+         alpha(1:this%proj_m) = -alpha(1:this%proj_m)
+         call this%proj_axpy(r, this%proj_b, this%proj_b_d_d, alpha, &
+              this%proj_m)
+      end if
       rnorm = sqrt(this%dot(r, r) / this%coef%volume)
 
       if (rnorm .gt. this%ksp%abs_tol) then
@@ -465,6 +507,81 @@ contains
          NEKO_COMM, ierr)
   end function ale_mesh_extension_dot
 
+  !> Inner products of a vector field with the first m vectors of a set,
+  !! each node counted once, with one global sum on the host.
+  !! @param h The m inner products.
+  !! @param set proj_x or proj_b.
+  !! @param set_d_d The device pointer arrays of the set.
+  !! @param v The vector field.
+  !! @param m Number of vectors of the set to use.
+  subroutine ale_mesh_extension_proj_dots(this, h, set, set_d_d, v, m)
+    class(ale_mesh_extension_t), intent(in) :: this
+    real(kind=rp), intent(out) :: h(:)
+    type(field_t), intent(in) :: set(:, :)
+    type(c_ptr), intent(in) :: set_d_d(3)
+    type(field_t), intent(in) :: v(3)
+    integer, intent(in) :: m
+    real(kind=rp) :: hc(m)
+    integer :: i, j, c, n, ierr
+
+    n = this%coef%dof%size()
+    h(1:m) = 0.0_rp
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       do c = 1, 3
+          call device_glsc3_many(hc, v(c)%x_d, set_d_d(c), &
+               this%coef%mult_d, m, n)
+          h(1:m) = h(1:m) + hc
+       end do
+       return
+    end if
+
+    do j = 1, m
+       do i = 1, n
+          h(j) = h(j) + this%coef%mult(i, 1, 1, 1) * &
+               (set(1, j)%x(i, 1, 1, 1) * v(1)%x(i, 1, 1, 1) + &
+               set(2, j)%x(i, 1, 1, 1) * v(2)%x(i, 1, 1, 1) + &
+               set(3, j)%x(i, 1, 1, 1) * v(3)%x(i, 1, 1, 1))
+       end do
+    end do
+    call MPI_Allreduce(MPI_IN_PLACE, h, m, MPI_REAL_PRECISION, MPI_SUM, &
+         NEKO_COMM, ierr)
+  end subroutine ale_mesh_extension_proj_dots
+
+  !> y = y + sum_j a(j) set(j) over the first m vectors of a set.
+  !! @param y The vector field to update.
+  !! @param set proj_x or proj_b.
+  !! @param set_d_d The device pointer arrays of the set.
+  !! @param a The m coefficients.
+  !! @param m Number of vectors of the set to use.
+  subroutine ale_mesh_extension_proj_axpy(this, y, set, set_d_d, a, m)
+    class(ale_mesh_extension_t), intent(inout) :: this
+    type(field_t), intent(inout) :: y(3)
+    type(field_t), intent(inout) :: set(:, :)
+    type(c_ptr), intent(in) :: set_d_d(3)
+    real(kind=rp), intent(in) :: a(:)
+    integer, intent(in) :: m
+    real(kind=rp) :: ar(m)
+    integer :: j, c, n
+
+    n = this%coef%dof%size()
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       ar = a(1:m)
+       call device_memcpy(ar, this%proj_alpha_d, m, HOST_TO_DEVICE, &
+            sync = .true.)
+       do c = 1, 3
+          call device_add2s2_many(y(c)%x_d, set_d_d(c), this%proj_alpha_d, &
+               m, n)
+       end do
+       return
+    end if
+
+    do j = 1, m
+       do c = 1, 3
+          call field_add2s2(y(c), set(c, j), a(j), n)
+       end do
+    end do
+  end subroutine ale_mesh_extension_proj_axpy
+
   !> Add the correction in el_corr to the space of previous corrections. A
   !! full space is emptied first.
   subroutine ale_mesh_extension_elasticity_proj_add(this)
@@ -485,8 +602,8 @@ contains
   subroutine ale_mesh_extension_elasticity_proj_orthonormalize(this)
     class(ale_mesh_extension_t), intent(inout) :: this
     real(kind=rp), parameter :: dep_tol = 1.0e-10_rp
-    real(kind=rp) :: alpha, s, s0
-    integer :: j, m, c, n
+    real(kind=rp) :: alpha(this%proj_size), s, s0
+    integer :: m, c, n
 
     n = this%coef%dof%size()
     m = this%proj_m + 1
@@ -499,14 +616,15 @@ contains
       end do
       call this%bc_projector%apply(pb(1, m)%x, pb(2, m)%x, pb(3, m)%x, n)
 
-      s0 = this%dot(px(:, m), pb(:, m))
-      do j = 1, m - 1
-         alpha = this%dot(px(:, m), pb(:, j))
-         do c = 1, 3
-            call field_add2s2(px(c, m), px(c, j), -alpha, n)
-            call field_add2s2(pb(c, m), pb(c, j), -alpha, n)
-         end do
-      end do
+      ! All inner products of the new vector in one sum; the last one is
+      ! its own squared norm in the operator
+      call this%proj_dots(alpha, pb, this%proj_b_d_d, px(:, m), m)
+      s0 = alpha(m)
+      if (m .gt. 1) then
+         alpha(1:m - 1) = -alpha(1:m - 1)
+         call this%proj_axpy(px(:, m), px, this%proj_x_d_d, alpha, m - 1)
+         call this%proj_axpy(pb(:, m), pb, this%proj_b_d_d, alpha, m - 1)
+      end if
       s = this%dot(px(:, m), pb(:, m))
       if (s .gt. dep_tol * s0) then
          do c = 1, 3
@@ -562,6 +680,22 @@ contains
        deallocate(this%proj_x)
        deallocate(this%proj_b)
     end if
+    do i = 1, 3
+       if (c_associated(this%proj_x_d_d(i))) then
+          call device_free(this%proj_x_d_d(i))
+          this%proj_x_d_d(i) = c_null_ptr
+       end if
+       if (c_associated(this%proj_b_d_d(i))) then
+          call device_free(this%proj_b_d_d(i))
+          this%proj_b_d_d(i) = c_null_ptr
+       end if
+    end do
+    if (c_associated(this%proj_alpha_d)) then
+       call device_free(this%proj_alpha_d)
+       this%proj_alpha_d = c_null_ptr
+    end if
+    if (allocated(this%proj_x_d)) deallocate(this%proj_x_d)
+    if (allocated(this%proj_b_d)) deallocate(this%proj_b_d)
   end subroutine ale_mesh_extension_free
 
 end module ale_mesh_extension
