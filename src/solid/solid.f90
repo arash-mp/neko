@@ -192,6 +192,17 @@ module solid
      integer :: newton_max_iter
      real(kind=rp) :: newton_abs_tol
      real(kind=rp) :: newton_rel_tol
+     !> Forcing term of the linear solves chosen by Eisenstat and Walker
+     !! (1996), choice 2, instead of the constant ksp_rel_tol.
+     logical :: forcing_ew
+     real(kind=rp) :: forcing_gamma
+     real(kind=rp) :: forcing_exponent
+     !> Line search on the Newton increment, and the residual before the
+     !! increment.
+     logical :: line_search
+     integer :: line_search_max_steps
+     real(kind=rp) :: line_search_tol
+     type(field_t) :: ls_r(3)
      !> Projection space of the linear solves: previous Newton increments
      !! X, orthonormal in the tangent inner product, and B = K_T X. First
      !! index is the displacement component, second the basis vector.
@@ -407,6 +418,35 @@ contains
          this%newton_abs_tol, 1.0e-12_rp)
     call json_get_or_default(params, 'newton.relative_tolerance', &
          this%newton_rel_tol, 1.0e-8_rp)
+    call json_get_or_default(params, 'solver.forcing', str, 'constant')
+    select case (str)
+    case ('constant')
+       this%forcing_ew = .false.
+    case ('eisenstat_walker')
+       this%forcing_ew = .true.
+       call json_get_or_default(params, 'solver.forcing_gamma', &
+            this%forcing_gamma, 0.9_rp)
+       call json_get_or_default(params, 'solver.forcing_exponent', &
+            this%forcing_exponent, 2.0_rp)
+    case default
+       call neko_error('solid: unknown solver.forcing ' // trim(str))
+    end select
+    call json_get_or_default(params, 'newton.line_search', str, 'none')
+    select case (str)
+    case ('none')
+       this%line_search = .false.
+    case ('critical_point')
+       this%line_search = .true.
+       call json_get_or_default(params, 'newton.line_search_max_steps', &
+            this%line_search_max_steps, 8)
+       call json_get_or_default(params, 'newton.line_search_tolerance', &
+            this%line_search_tol, 0.5_rp)
+       do c = 1, 3
+          call this%ls_r(c)%init(this%dm, 'solid_ls_r')
+       end do
+    case default
+       call neko_error('solid: unknown newton.line_search ' // trim(str))
+    end select
     call json_get_or_default(params, 'load_steps', this%load_steps, 1)
     call json_get_or_default(params, 'time_scheme', str, 'newmark')
     select case (str)
@@ -481,6 +521,18 @@ contains
          '   abs. tol: ', this%newton_abs_tol, '   rel. tol: ', &
          this%newton_rel_tol
     call neko_log%message(log_buf)
+    if (this%forcing_ew) then
+       write(log_buf, '(A,ES10.3,A,ES10.3)') &
+            'Forcing         : eisenstat_walker   gamma: ', &
+            this%forcing_gamma, '   exponent: ', this%forcing_exponent
+       call neko_log%message(log_buf)
+    end if
+    if (this%line_search) then
+       write(log_buf, '(A,I0,A,ES10.3)') &
+            'Line search     : critical_point   max steps: ', &
+            this%line_search_max_steps, '   tol: ', this%line_search_tol
+       call neko_log%message(log_buf)
+    end if
 
     this%pc_coupled = trim(this%pc_type) .eq. 'coupled_pmg'
     if (this%pc_coupled) then
@@ -993,7 +1045,9 @@ contains
     logical, intent(in) :: dynamic
     real(kind=rp), intent(in) :: load_factor
     real(kind=rp) :: rnorm, fnorm, c0, newton_tol, b(0:2), beta, gamma
-    integer :: it, n, c, cg_iter
+    real(kind=rp) :: rnorm_old, eta, eta_old, safeguard
+    real(kind=rp) :: step, step_new, lo, hi, g, g_lo, g_hi, g_tol
+    integer :: it, n, c, cg_iter, ls
     logical :: converged, pmg_tracked
     character(len=LOG_SIZE) :: log_buf
 
@@ -1043,58 +1097,36 @@ contains
     this%last_ksp_iter = 0
     converged = .false.
     pmg_tracked = .false.
-    do it = 1, this%newton_max_iter + 1
-       if (dynamic .and. this%time_scheme .eq. SOLID_GENALPHA) then
-          ! Newmark relations with the beta and gamma of generalized-alpha
-          call genalpha_kinematics(this%acx, this%vx, this%dx, this%dx_n, &
-               this%vx_n, this%acx_n)
-          call genalpha_kinematics(this%acy, this%vy, this%dy, this%dy_n, &
-               this%vy_n, this%acy_n)
-          call genalpha_kinematics(this%acz, this%vz, this%dz, this%dz_n, &
-               this%vz_n, this%acz_n)
-       else if (dynamic .and. this%time_scheme .eq. SOLID_BDF2) then
-          ! BDF2 for the velocity and for the acceleration
-          call this%bdf_derivative(this%vx, this%dx, this%dx_n, this%dx_nm, &
-               b, dt)
-          call this%bdf_derivative(this%vy, this%dy, this%dy_n, this%dy_nm, &
-               b, dt)
-          call this%bdf_derivative(this%vz, this%dz, this%dz_n, this%dz_nm, &
-               b, dt)
-          call this%bdf_derivative(this%acx, this%vx, this%vx_n, this%vx_nm, &
-               b, dt)
-          call this%bdf_derivative(this%acy, this%vy, this%vy_n, this%vy_nm, &
-               b, dt)
-          call this%bdf_derivative(this%acz, this%vz, this%vz_n, this%vz_nm, &
-               b, dt)
-       else if (dynamic) then
-          ! Newmark, beta = 1/4, gamma = 1/2
-          call newmark_kinematics(this%acx, this%vx, this%dx, this%dx_n, &
-               this%vx_n, this%acx_n)
-          call newmark_kinematics(this%acy, this%vy, this%dy, this%dy_n, &
-               this%vy_n, this%acy_n)
-          call newmark_kinematics(this%acz, this%vz, this%dz, this%dz_n, &
-               this%vz_n, this%acz_n)
-       end if
-
-       call this%residual(dynamic, load_factor)
-       rnorm = this%norm(this%r)
-       if (it .eq. 1) this%last_res_start = rnorm
-
-       newton_tol = max(this%newton_abs_tol, this%newton_rel_tol * fnorm)
+    newton_tol = max(this%newton_abs_tol, this%newton_rel_tol * fnorm)
+    call trial_residual()
+    this%last_res_start = rnorm
+    do it = 0, this%newton_max_iter
        if (rnorm .le. newton_tol) then
           converged = .true.
-          this%last_newton_iter = it - 1
+          this%last_newton_iter = it
           this%last_res_final = rnorm
           exit
        end if
-       if (it .gt. this%newton_max_iter) exit
+       if (it .eq. this%newton_max_iter) exit
 
        ! K_T delta = -R, solved to a tolerance relative to the residual, but
        ! not further than a tenth of what Newton itself has to reach
        do c = 1, 3
+          if (this%line_search) call field_copy(this%ls_r(c), this%r(c), n)
           call field_cmult(this%r(c), -1.0_rp, n)
        end do
-       this%ksp_abs_tol = max(this%ksp_rel_tol * rnorm, 0.1_rp * newton_tol)
+       eta = this%ksp_rel_tol
+       if (this%forcing_ew .and. it .gt. 0) then
+          ! Eisenstat and Walker (1996), choice 2 with its safeguard, never
+          ! looser than the given relative tolerance
+          eta = this%forcing_gamma * (rnorm / rnorm_old)**this%forcing_exponent
+          safeguard = this%forcing_gamma * eta_old**this%forcing_exponent
+          if (safeguard .gt. 0.1_rp) eta = max(eta, safeguard)
+          eta = min(eta, this%ksp_rel_tol)
+       end if
+       eta_old = eta
+       rnorm_old = rnorm
+       this%ksp_abs_tol = max(eta * rnorm, 0.1_rp * newton_tol)
        ! Take the part of the increment that lies in the space of the
        ! previous increments, and solve only for the rest, if it is above
        ! the tolerance
@@ -1127,6 +1159,52 @@ contains
        call field_add2(this%dx, this%dd(1), n)
        call field_add2(this%dy, this%dd(2), n)
        call field_add2(this%dz, this%dd(3), n)
+       call trial_residual()
+
+       if (this%line_search) then
+          ! Step length at which the residual is orthogonal to the
+          ! increment, g(step) = dd . R(d + step dd) = 0, which is the
+          ! minimum of the energy along the increment. Bracketed secant
+          ! iteration on g, starting from the full step and never beyond it.
+          g_lo = this%proj_dot(this%ls_r, this%dd)
+          if (g_lo .ge. 0.0_rp) then
+             call neko_error('solid: line search, the Newton increment ' // &
+                  'is not a descent direction')
+          end if
+          g_tol = this%line_search_tol * abs(g_lo)
+          lo = 0.0_rp
+          hi = 1.0_rp
+          step = 1.0_rp
+          do ls = 0, this%line_search_max_steps
+             g = this%proj_dot(this%r, this%dd)
+             if (abs(g) .le. g_tol .or. rnorm .le. newton_tol) exit
+             if (g .lt. 0.0_rp) then
+                if (step .eq. 1.0_rp) exit
+                lo = step
+                g_lo = g
+             else
+                hi = step
+                g_hi = g
+             end if
+             if (ls .eq. this%line_search_max_steps) then
+                write(log_buf, '(A,ES12.5,A,ES12.5)') &
+                     'solid: line search failed, bracket ', lo, ' to ', hi
+                call neko_error(trim(log_buf))
+             end if
+             step_new = lo - g_lo * (hi - lo) / (g_hi - g_lo)
+             step_new = min(max(step_new, lo + 0.1_rp * (hi - lo)), &
+                  hi - 0.1_rp * (hi - lo))
+             call field_add2s2(this%dx, this%dd(1), step_new - step, n)
+             call field_add2s2(this%dy, this%dd(2), step_new - step, n)
+             call field_add2s2(this%dz, this%dd(3), step_new - step, n)
+             step = step_new
+             call trial_residual()
+          end do
+          if (step .lt. 1.0_rp) then
+             write(log_buf, '(A,ES10.3)') 'solid: line search step ', step
+             call neko_log%message(log_buf)
+          end if
+       end if
     end do
 
     if (.not. converged) then
@@ -1151,6 +1229,46 @@ contains
     end if
 
   contains
+
+    !> Kinematics of the time scheme for the trial displacement, the
+    !! residual in r and its norm in rnorm.
+    subroutine trial_residual()
+
+      if (dynamic .and. this%time_scheme .eq. SOLID_GENALPHA) then
+         ! Newmark relations with the beta and gamma of generalized-alpha
+         call genalpha_kinematics(this%acx, this%vx, this%dx, this%dx_n, &
+              this%vx_n, this%acx_n)
+         call genalpha_kinematics(this%acy, this%vy, this%dy, this%dy_n, &
+              this%vy_n, this%acy_n)
+         call genalpha_kinematics(this%acz, this%vz, this%dz, this%dz_n, &
+              this%vz_n, this%acz_n)
+      else if (dynamic .and. this%time_scheme .eq. SOLID_BDF2) then
+         ! BDF2 for the velocity and for the acceleration
+         call this%bdf_derivative(this%vx, this%dx, this%dx_n, this%dx_nm, &
+              b, dt)
+         call this%bdf_derivative(this%vy, this%dy, this%dy_n, this%dy_nm, &
+              b, dt)
+         call this%bdf_derivative(this%vz, this%dz, this%dz_n, this%dz_nm, &
+              b, dt)
+         call this%bdf_derivative(this%acx, this%vx, this%vx_n, this%vx_nm, &
+              b, dt)
+         call this%bdf_derivative(this%acy, this%vy, this%vy_n, this%vy_nm, &
+              b, dt)
+         call this%bdf_derivative(this%acz, this%vz, this%vz_n, this%vz_nm, &
+              b, dt)
+      else if (dynamic) then
+         ! Newmark, beta = 1/4, gamma = 1/2
+         call newmark_kinematics(this%acx, this%vx, this%dx, this%dx_n, &
+              this%vx_n, this%acx_n)
+         call newmark_kinematics(this%acy, this%vy, this%dy, this%dy_n, &
+              this%vy_n, this%acy_n)
+         call newmark_kinematics(this%acz, this%vz, this%dz, this%dz_n, &
+              this%vz_n, this%acz_n)
+      end if
+
+      call this%residual(dynamic, load_factor)
+      rnorm = this%norm(this%r)
+    end subroutine trial_residual
 
     !> Newmark relations of one component, beta = 1/4 and gamma = 1/2:
     !! a = c0 (d - d_n) - 4 / dt v_n - a_n, v = v_n + dt / 2 (a_n + a).
@@ -1552,6 +1670,7 @@ contains
        call this%rob_f(c)%free()
        call this%r(c)%free()
        call this%s(c)%free()
+       call this%ls_r(c)%free()
        call this%s_n(c)%free()
        call this%proj_xbar(c)%free()
     end do
