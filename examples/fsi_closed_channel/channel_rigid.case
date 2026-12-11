@@ -1,0 +1,96 @@
+{
+ "version": 1.0,
+ "case": {
+  "mesh_file": "fluid.nmsh",
+  "output_at_end": true,
+  "output_boundary": false,
+  "output_checkpoints": false,
+  "time": {
+   "end_time": 2.0,
+   "timestep": 0.005
+  },
+  "numerics": {
+   "time_order": 2,
+   "polynomial_order": 4,
+   "dealias": true
+  },
+  "fluid": {
+   "scheme": "pnpn",
+   "rho": 1.0,
+   "mu": 0.00035714285714285714,
+   "initial_condition": {
+    "type": "expression",
+    "value": [
+     "5*(1-y^4)/4 + 0.3*cos(12*z)*exp(0.5-32.4*(1-abs(y))^2)*(1-abs(y))",
+     "0",
+     "21.6*sin(12*x)*exp(-32.4*(1-abs(y))^2)*(1-abs(y))"
+    ]
+   },
+   "flow_rate_force": {
+    "direction": 1,
+    "value": 1.0,
+    "use_averaged_flow": true
+   },
+   "velocity_solver": {
+    "type": "cg",
+    "preconditioner": {
+     "type": "jacobi"
+    },
+    "absolute_tolerance": 1e-07,
+    "max_iterations": 800
+   },
+   "pressure_solver": {
+    "type": "gmres",
+    "preconditioner": {
+     "type": "phmg"
+    },
+    "projection_space_size": 8,
+    "projection_reorthogonalize_basis": true,
+    "absolute_tolerance": 1e-06,
+    "max_iterations": 1000
+   },
+   "boundary_conditions": [
+    {
+     "type": "no_slip",
+     "zone_indices": [
+      3,
+      4
+     ]
+    }
+   ],
+   "output_control": "simulationtime",
+   "output_value": 2.0
+  },
+  "simulation_components": [
+   {
+    "type": "force_torque",
+    "name": "lower_wall",
+    "compute_control": "tsteps",
+    "compute_value": 1,
+    "zone_id": 3,
+    "zone_name": "lower_wall",
+    "center": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "center_type": "fixed"
+   },
+   {
+    "type": "force_torque",
+    "name": "upper_wall",
+    "compute_control": "tsteps",
+    "compute_value": 1,
+    "zone_id": 4,
+    "zone_name": "upper_wall",
+    "center": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "center_type": "fixed"
+   }
+  ],
+  "output_directory": "rigid"
+ }
+}

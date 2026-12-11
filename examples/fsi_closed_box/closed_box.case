@@ -1,0 +1,160 @@
+{
+ "version": 1.0,
+ "case": {
+  "mesh_file": "fluid.nmsh",
+  "output_at_end": false,
+  "output_boundary": false,
+  "output_checkpoints": false,
+  "time": {
+   "end_time": 1.0,
+   "timestep": 0.0025
+  },
+  "numerics": {
+   "time_order": 2,
+   "polynomial_order": 4,
+   "dealias": true
+  },
+  "fluid": {
+   "scheme": "pnpn_fsi_flexible",
+   "rho": 1.0,
+   "mu": 0.01,
+   "fsi": {
+    "subiteration": {
+     "reuse_steps": 3,
+     "max_iterations": 60,
+     "interface_residual": "absolute",
+     "tolerance": 1e-08,
+     "relaxation": 0.75,
+     "iterate_explicit_terms": true
+    },
+    "volume_constraint": true
+   },
+   "initial_condition": {
+    "type": "uniform",
+    "value": [
+     0.0,
+     0.0,
+     0.0
+    ]
+   },
+   "velocity_solver": {
+    "type": "cg",
+    "preconditioner": {
+     "type": "jacobi"
+    },
+    "absolute_tolerance": 1e-09,
+    "max_iterations": 800
+   },
+   "pressure_solver": {
+    "type": "gmres",
+    "preconditioner": {
+     "type": "phmg"
+    },
+    "absolute_tolerance": 1e-08,
+    "max_iterations": 1000
+   },
+   "ale": {
+    "enabled": true,
+    "extension": {
+     "type": "elasticity"
+    },
+    "solver": {
+     "projection_space_size": 0,
+     "type": "cg",
+     "preconditioner": {
+      "type": "phmg"
+     },
+     "absolute_tolerance": 1e-08,
+     "max_iterations": 10000
+    },
+    "bodies": [
+     {
+      "name": "wall",
+      "zone_indices": [
+       4
+      ],
+      "stiff_geom": {
+       "type": "cheap_dist",
+       "decay_profile": "tanh",
+       "gain": 1.0,
+       "stiff_dist": 0.5
+      }
+     }
+    ]
+   },
+   "boundary_conditions": [
+    {
+     "type": "no_slip",
+     "zone_indices": [
+      3
+     ]
+    },
+    {
+     "type": "no_slip",
+     "zone_indices": [
+      4
+     ],
+     "moving": true
+    }
+   ],
+   "output_control": "simulationtime",
+   "output_value": 100.0
+  },
+  "solid": {
+   "mesh_file": "solid.nmsh",
+   "material": {
+    "type": "linear",
+    "density": 10.0,
+    "young_modulus": 5.0,
+    "poisson_ratio": 0.3
+   },
+   "solver": {
+    "projection_space_size": 0,
+    "max_iterations": 20000,
+    "relative_tolerance": 1e-08,
+    "preconditioner": {
+     "type": "phmg"
+    }
+   },
+   "boundary_conditions": [
+    {
+     "type": "fsi_interface",
+     "zone_indices": [
+      3
+     ]
+    },
+    {
+     "type": "fixed",
+     "components": [
+      1,
+      1,
+      1
+     ],
+     "zone_indices": [
+      4
+     ]
+    }
+   ],
+   "monitor_points": [
+    [
+     1.0,
+     1.0,
+     1.0
+    ],
+    [
+     1.0,
+     1.1,
+     1.0
+    ]
+   ],
+   "time_scheme": "newmark",
+   "output_every": 0,
+   "body_force": [
+    0.0,
+    -0.01,
+    0.0
+   ]
+  },
+  "simulation_components": []
+ }
+}

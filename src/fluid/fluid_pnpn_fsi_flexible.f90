@@ -51,7 +51,8 @@ module fluid_pnpn_fsi_flexible
   use global_interpolation, only : global_interpolation_t
   use field, only : field_t
   use field_math, only : field_copy, field_rzero, field_cmult, field_add2, &
-       field_sub2, field_col2, field_masked_scatter_copy_0
+       field_sub2, field_col2, field_cadd, field_glsc2, &
+       field_masked_scatter_copy_0
   use device, only : device_memcpy, HOST_TO_DEVICE, DEVICE_TO_HOST
   use operators, only : strain_rate
   use num_types, only : rp, dp, i8
@@ -69,11 +70,11 @@ module fluid_pnpn_fsi_flexible
   use checkpoint_payload, only : checkpoint_payload_t
   use math, only : copy, glsc3, glsum
   use device_math, only : device_copy
-  use comm, only : pe_rank, NEKO_COMM
+  use comm, only : pe_rank, NEKO_COMM, MPI_REAL_PRECISION
   use file, only : file_t
   use vector, only : vector_t
   use mpi_f08, only : MPI_Wtime, MPI_Exscan, MPI_Allreduce, MPI_INTEGER8, &
-       MPI_SUM
+       MPI_SUM, MPI_IN_PLACE
   implicit none
   private
 
@@ -159,6 +160,37 @@ module fluid_pnpn_fsi_flexible
      !! inertia of a fluid layer of this thickness. 0 switches it off.
      real(kind=rp) :: am_length
      real(kind=rp), allocatable :: vf(:, :)
+     !> Fluid whose boundaries all prescribe the velocity (no outflow or
+     !! pressure boundary): the fluid volume can only change by what the
+     !! other boundaries let in, so the net flux of the interface velocity
+     !! has to balance their net flux (zero for walls and periodic
+     !! boundaries). The multiplier of this condition is the uniform
+     !! pressure p0, which the fluid cannot determine (its pressure has
+     !! zero mean). p0 is added to the fluid pressure in the load of the
+     !! solid and set in every sub-iteration so that the solid velocity
+     !! satisfies the condition (Kuettler, Foerster and Wall, Comput. Mech.
+     !! 38, 2006). One p0: the fluid must be one connected region.
+     logical :: volume_constraint
+     real(kind=rp) :: p0 = 0.0_rp
+     !> Interface node of each node of the interface facets.
+     integer, allocatable :: facet_if(:)
+     !> Outward normal of the fluid times the surface weight at the
+     !! interface nodes, on the trial mesh.
+     real(kind=rp), allocatable :: nda(:, :)
+     !> Change of the solid velocity at the fluid interface nodes per unit
+     !! of p0, and the same for the load of the solid at its facet nodes.
+     real(kind=rp), allocatable :: vs_p0(:, :)
+     real(kind=rp), allocatable :: sig_p0(:, :)
+     !> Outward normal of the fluid times the surface weight at the nodes
+     !! of the other boundaries, and the net flux of the fluid velocity
+     !! through them in this time step.
+     type(field_t) :: bdry_nda(3)
+     real(kind=rp) :: flux_bdry = 0.0_rp
+     !> Net flux through all boundaries per interface area, with the solid
+     !! velocity on the interface, before and after the last correction of
+     !! p0.
+     real(kind=rp) :: flux_start = 0.0_rp
+     real(kind=rp) :: flux_final = 0.0_rp
      !> Quasi-Newton method: 'iqn_ils' reuses the columns of the last
      !! reuse_steps steps in the least-squares problem, 'iqn_imvj' keeps
      !! the Jacobian of the last reuse_steps steps and corrects it with the
@@ -229,6 +261,11 @@ module fluid_pnpn_fsi_flexible
      procedure, pass(this), private :: log_settings => flex_log_settings
      procedure, pass(this), private :: interface_dot => flex_interface_dot
      procedure, pass(this), private :: interface_rms => flex_interface_rms
+     procedure, pass(this), private :: boundary_flux => flex_boundary_flux
+     procedure, pass(this), private :: set_boundary_weights => &
+          flex_set_boundary_weights
+     procedure, pass(this), private :: constrain_volume => &
+          flex_constrain_volume
      procedure, pass(this), private :: iqn_update => flex_iqn_update
      procedure, pass(this), private :: iqn_end_step => flex_iqn_end_step
      procedure, pass(this), private :: chkp_register => flex_chkp_register
@@ -287,6 +324,9 @@ contains
        write(log_buf, '(A)') 'Added mass length               : off'
     end if
     call neko_log%message(log_buf)
+    write(log_buf, '(A,L1)') 'Volume constraint               : ', &
+         this%volume_constraint
+    call neko_log%message(log_buf)
     if (this%solid%bdf_kinematics) then
        write(log_buf, '(A)') 'Interface velocity / mesh update: BDF2'
     else
@@ -325,6 +365,7 @@ contains
     type(chkp_t), target, intent(inout) :: chkp
     logical, intent(in) :: output_boundary
     real(kind=rp), allocatable :: area(:)
+    integer, allocatable :: node_if(:)
     integer :: i, k, n, n_f, idx(4)
     character(len=LOG_SIZE) :: log_buf
     character(len=:), allocatable :: fname, method
@@ -376,6 +417,8 @@ contains
     end if
     call json_get_or_default(params, 'fsi.subiteration.added_mass_length', &
          this%am_length, 0.0_rp)
+    call json_get_or_default(params, 'fsi.volume_constraint', &
+         this%volume_constraint, .false.)
     call json_get_or_default(params, 'fsi.subiteration.method', method, &
          'iqn_ils')
     if (method .ne. 'iqn_ils' .and. method .ne. 'iqn_imvj') then
@@ -458,6 +501,23 @@ contains
     end do
     deallocate(area)
     this%if_area = glsum(this%wgt_area, n_f)
+
+    ! Interface node of each node of the interface facets
+    allocate(node_if(n))
+    node_if = 0
+    do i = 1, n_f
+       node_if(this%ale%bc_moving%msk(i)) = i
+    end do
+    allocate(this%facet_if(this%ale%bc_moving%facet_node_msk(0)))
+    do i = 1, size(this%facet_if)
+       this%facet_if(i) = node_if(this%ale%bc_moving%facet_node_msk(i))
+    end do
+    if (any(this%facet_if .eq. 0)) then
+       call neko_error('pnpn_fsi_flexible: an interface facet node is ' // &
+            'not an interface node')
+    end if
+    deallocate(node_if)
+    allocate(this%nda(n_f, 3), this%vs_p0(n_f, 3))
 
     allocate(this%r(n_f, 3), this%r_prev(n_f, 3), this%vs(n_f, 3))
     allocate(this%vs_prev(n_f, 3), this%dvg(n_f, 3))
@@ -558,6 +618,20 @@ contains
          this%solid%if_z, this%solid%n_if)
     allocate(this%sig(6, this%solid%n_if))
     call this%buf_s%init(this%solid%n_if)
+    if (this%volume_constraint .and. this%prs_dirichlet) then
+       call neko_error("pnpn_fsi_flexible: fsi.volume_constraint is for " // &
+            "a fluid without a pressure boundary condition (outflow)")
+    end if
+    if (.not. this%volume_constraint .and. .not. this%prs_dirichlet) then
+       call neko_log%warning("pnpn_fsi_flexible: the fluid has no " // &
+            "pressure boundary condition (outflow). Its volume is only " // &
+            "kept with fsi.volume_constraint set to true.")
+    end if
+    if (this%volume_constraint) call this%set_boundary_weights()
+    ! Stress of a uniform unit pressure
+    allocate(this%sig_p0(6, this%solid%n_if))
+    this%sig_p0(1:3, :) = -1.0_rp
+    this%sig_p0(4:6, :) = 0.0_rp
     allocate(this%vf(3, this%solid%n_if))
 
     ! Time series: the displacement of each monitored point of the solid,
@@ -568,9 +642,10 @@ contains
        header = header // 'disp_x_' // trim(p_str) // ',disp_y_' // &
             trim(p_str) // ',disp_z_' // trim(p_str) // ','
     end do
-    header = header // 'sub_iterations,converged,interface_residual,wall_time'
+    header = header // 'sub_iterations,converged,interface_residual,' // &
+         'wall_time,fluid_volume,uniform_pressure'
     call this%results_file%set_header(header)
-    call this%results_row%init(3 * this%solid%n_monitor + 4)
+    call this%results_row%init(3 * this%solid%n_monitor + 6)
 
     call this%chkp_register()
 
@@ -592,7 +667,7 @@ contains
     maxcol = this%max_subiter * (this%iqn_reuse + 1)
     m = 9 + 3 * maxcol * merge(4, 2, this%imvj)
     allocate(this%chkp_if(m, this%ale%bc_moving%msk(0)))
-    allocate(this%chkp_state(8 + 2 * this%iqn_reuse))
+    allocate(this%chkp_state(10 + 2 * this%iqn_reuse))
     this%chkp_if = 0.0_rp
     this%chkp_state = 0.0_rp
 
@@ -633,6 +708,8 @@ contains
        this%chkp_state(7 + r) = real(this%mvj_nsteps, kind=rp)
        this%chkp_state(8 + r:7 + 2 * r) = real(this%mvj_step_cols, kind=rp)
     end if
+
+    this%chkp_state(8 + 2 * r) = this%p0
 
     do i = 1, size(this%chkp_if, 2)
        do j = 1, 3
@@ -675,6 +752,8 @@ contains
        this%mvj_nsteps = nint(this%chkp_state(7 + r))
        this%mvj_step_cols = nint(this%chkp_state(8 + r:7 + 2 * r))
     end if
+
+    this%p0 = this%chkp_state(8 + 2 * r)
 
     do i = 1, size(this%chkp_if, 2)
        do j = 1, 3
@@ -763,6 +842,182 @@ contains
          glsc3(a(:, 2), a(:, 2), this%wgt_area, n_f) + &
          glsc3(a(:, 3), a(:, 3), this%wgt_area, n_f)) / this%if_area)
   end function flex_interface_rms
+
+  !> Net flux of the fluid velocity out of the fluid through the
+  !! boundaries other than the interface, int u . n dS. These boundaries do
+  !! not move, so their normals and surface weights are the ones of
+  !! set_boundary_weights.
+  function flex_boundary_flux(this) result(res)
+    class(fluid_pnpn_fsi_flex_t), intent(in) :: this
+    real(kind=rp) :: res
+    integer :: n
+
+    n = this%dm_Xh%size()
+    res = field_glsc2(this%u, this%bdry_nda(1), n) + &
+         field_glsc2(this%v, this%bdry_nda(2), n) + &
+         field_glsc2(this%w, this%bdry_nda(3), n)
+  end function flex_boundary_flux
+
+  !> Outward normal times surface weight at the nodes of the fluid
+  !! boundaries other than the interface, zero elsewhere, in bdry_nda. A
+  !! node on the edge between the interface and another boundary keeps the
+  !! part of the other boundary.
+  subroutine flex_set_boundary_weights(this)
+    class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
+    integer :: z, i, c, e, f, k, lx, idx(4)
+    real(kind=rp) :: nda(3)
+
+    lx = this%Xh%lx
+    do c = 1, 3
+       call this%bdry_nda(c)%init(this%dm_Xh, 'fsi_bdry_nda')
+       this%bdry_nda(c)%x = 0.0_rp
+    end do
+    do z = 1, size(this%msh%labeled_zones)
+       do i = 1, this%msh%labeled_zones(z)%size
+          f = this%msh%labeled_zones(z)%facet_el(i)%x(1)
+          e = this%msh%labeled_zones(z)%facet_el(i)%x(2)
+          call add_facet(f, e, 1.0_rp)
+       end do
+    end do
+    ! Without the interface facets
+    associate (bc => this%ale%bc_moving)
+      do i = 1, size(this%facet_if)
+         k = bc%facet_node_msk(i)
+         idx = nonlinear_index(k, lx, lx, lx)
+         nda = this%c_Xh%get_normal(idx(1), idx(2), idx(3), idx(4), &
+              bc%facet(i)) * this%c_Xh%get_area(idx(1), idx(2), idx(3), &
+              idx(4), bc%facet(i))
+         do c = 1, 3
+            this%bdry_nda(c)%x(k, 1, 1, 1) = &
+                 this%bdry_nda(c)%x(k, 1, 1, 1) - nda(c)
+         end do
+      end do
+    end associate
+    do c = 1, 3
+       call this%bdry_nda(c)%copy_from(HOST_TO_DEVICE, c .eq. 3)
+    end do
+
+  contains
+
+    !> Add `sgn` times normal times surface weight of the nodes of facet
+    !! `f` of element `e`.
+    subroutine add_facet(f, e, sgn)
+      integer, intent(in) :: f, e
+      real(kind=rp), intent(in) :: sgn
+      integer :: lo(3), hi(3), i1, i2, i3
+      real(kind=rp) :: nda(3)
+
+      lo = 1
+      hi = lx
+      ! Facets 1, 2: first index 1, lx; 3, 4: second; 5, 6: third
+      lo((f + 1) / 2) = merge(1, lx, mod(f, 2) .eq. 1)
+      hi((f + 1) / 2) = lo((f + 1) / 2)
+      do i3 = lo(3), hi(3)
+         do i2 = lo(2), hi(2)
+            do i1 = lo(1), hi(1)
+               nda = this%c_Xh%get_normal(i1, i2, i3, e, f) * &
+                    this%c_Xh%get_area(i1, i2, i3, e, f)
+               this%bdry_nda(1)%x(i1, i2, i3, e) = &
+                    this%bdry_nda(1)%x(i1, i2, i3, e) + sgn * nda(1)
+               this%bdry_nda(2)%x(i1, i2, i3, e) = &
+                    this%bdry_nda(2)%x(i1, i2, i3, e) + sgn * nda(2)
+               this%bdry_nda(3)%x(i1, i2, i3, e) = &
+                    this%bdry_nda(3)%x(i1, i2, i3, e) + sgn * nda(3)
+            end do
+         end do
+      end do
+    end subroutine add_facet
+  end subroutine flex_set_boundary_weights
+
+  !> Set the uniform pressure p0 so that the fluid volume can follow the
+  !! trial velocity of the solid: its net flux through the interface of
+  !! the trial mesh balances the net flux of the fluid velocity through
+  !! the other boundaries (zero for walls and periodic boundaries, the
+  !! prescribed inflow otherwise). The solid is brought to that pressure.
+  !! @details Called after the solid was solved under the fluid load with
+  !! the previous p0. The flux is linear in p0 through the response of the
+  !! solid to a uniform unit pressure, which is solved once per time step
+  !! with the tangent of the solid. The load and the trial displacement of
+  !! the solid are moved along that response and the solid is solved again
+  !! from there, so its trial state satisfies the solid equations with the
+  !! new p0. The Newton and CG iterations of both solves are added up.
+  !! @param time Time state of the step.
+  !! @param first First sub-iteration of the time step: take the flux
+  !! through the other boundaries from the fluid velocity, which holds
+  !! their boundary values of this step, and solve the unit pressure
+  !! response.
+  !! @note Device port: the normals and the surface weights of the
+  !! interface are read on the host (the coefficients keep them current
+  !! there), the interface vectors are on the host as for the quasi-Newton
+  !! method, see iqn_update. The flux through the other boundaries and the
+  !! solid response run on the device.
+  subroutine flex_constrain_volume(this, time, first)
+    class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
+    type(time_state_t), intent(in) :: time
+    logical, intent(in) :: first
+    real(kind=rp) :: nrm(3), area, dp0, res_start, flux(2)
+    integer :: i, k, m, idx(4), newton_iter, ksp_iter, ierr
+    character(len=LOG_SIZE) :: log_buf
+
+    this%nda = 0.0_rp
+    associate (bc => this%ale%bc_moving)
+      do i = 1, size(this%facet_if)
+         k = bc%facet_node_msk(i)
+         m = this%facet_if(i)
+         idx = nonlinear_index(k, this%Xh%lx, this%Xh%ly, this%Xh%lz)
+         nrm = this%c_Xh%get_normal(idx(1), idx(2), idx(3), idx(4), &
+              bc%facet(i))
+         area = this%c_Xh%get_area(idx(1), idx(2), idx(3), idx(4), &
+              bc%facet(i))
+         this%nda(m, :) = this%nda(m, :) + area * nrm
+      end do
+    end associate
+
+    if (first) then
+       this%flux_bdry = this%boundary_flux()
+       call this%solid%solve_load_response(this%sig_p0, ksp_iter)
+       call interface_evaluate(this%solid_to_fluid, this%vs_p0(:, 1), &
+            this%solid%zl(1), this%buf_f)
+       call interface_evaluate(this%solid_to_fluid, this%vs_p0(:, 2), &
+            this%solid%zl(2), this%buf_f)
+       call interface_evaluate(this%solid_to_fluid, this%vs_p0(:, 3), &
+            this%solid%zl(3), this%buf_f)
+       this%vs_p0 = this%vs_p0 * &
+            this%solid%velocity_per_displacement(real(time%dt, kind=rp))
+       write(log_buf, '(A,I0)') 'Uniform pressure response of the solid, ' // &
+            'CG iterations: ', ksp_iter
+       call neko_log%message(log_buf)
+    end if
+
+    ! Flux of the solid velocity and of its change per unit of p0 through
+    ! the interface, in one reduction
+    flux(1) = sum(this%vs * this%nda)
+    flux(2) = sum(this%vs_p0 * this%nda)
+    call MPI_Allreduce(MPI_IN_PLACE, flux, 2, MPI_REAL_PRECISION, MPI_SUM, &
+         NEKO_COMM, ierr)
+    if (flux(2) .eq. 0.0_rp) then
+       call neko_error('pnpn_fsi_flexible: a uniform pressure does not ' // &
+            'change the fluid volume')
+    end if
+    this%flux_start = (flux(1) + this%flux_bdry) / this%if_area
+    dp0 = -(flux(1) + this%flux_bdry) / flux(2)
+    this%p0 = this%p0 + dp0
+
+    newton_iter = this%solid%last_newton_iter
+    ksp_iter = this%solid%last_ksp_iter
+    res_start = this%solid%last_res_start
+    call this%solid%add_load_response(dp0)
+    call this%solid%solve_trial(real(time%dt, kind=rp))
+    call this%transfer_velocity()
+    this%solid%last_newton_iter = this%solid%last_newton_iter + newton_iter
+    this%solid%last_ksp_iter = this%solid%last_ksp_iter + ksp_iter
+    this%solid%last_res_start = res_start
+
+    flux(1) = sum(this%vs * this%nda)
+    call MPI_Allreduce(MPI_IN_PLACE, flux, 1, MPI_REAL_PRECISION, MPI_SUM, &
+         NEKO_COMM, ierr)
+    this%flux_final = (flux(1) + this%flux_bdry) / this%if_area
+  end subroutine flex_constrain_volume
 
   !> IQN-ILS update of the interface velocity iterate.
   !! @details With V and W the differences of the residual and of the solid
@@ -1064,7 +1319,7 @@ contains
     end if
   end subroutine flex_advance_mesh
 
-  !> Fluid Cauchy stress, sigma = -p I + 2 mu S, sent to the solid.
+  !> Fluid Cauchy stress, sigma = -(p + p0) I + 2 mu S, sent to the solid.
   subroutine flex_transfer_stress(this)
     class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
     integer :: n
@@ -1097,14 +1352,17 @@ contains
 
   contains
 
-    !> s = 2 mu s, minus p on the diagonal.
+    !> s = 2 mu s, minus p + p0 on the diagonal.
     subroutine stress_component(s, diagonal)
       type(field_t), intent(inout) :: s
       logical, intent(in) :: diagonal
 
       call field_col2(s, this%mu, n)
       call field_cmult(s, 2.0_rp, n)
-      if (diagonal) call field_sub2(s, this%p, n)
+      if (diagonal) then
+         call field_sub2(s, this%p, n)
+         call field_cadd(s, -this%p0, n)
+      end if
     end subroutine stress_component
   end subroutine flex_transfer_stress
 
@@ -1315,6 +1573,9 @@ contains
        end if
        call this%solid%solve_trial(real(time%dt, kind=rp))
        call this%transfer_velocity()
+       if (this%volume_constraint) then
+          call this%constrain_volume(time, kit .eq. 1)
+       end if
        call profiler_end_region('Solid', 2)
        t_solid = t_solid + MPI_Wtime() - t1
 
@@ -1369,7 +1630,19 @@ contains
             this%iqn_nstored
        call neko_log%message(log_buf)
 
-       if (kit .ge. this%min_subiter .and. rnorm .le. res_target) then
+       if (this%volume_constraint) then
+          write(log_buf, '(A12,A3,A15,3x,A15,3x,A15)') &
+               'Volume      ', ' | ', 'Pressure p0:', 'Flux/area:', &
+               'Corrected:'
+          call neko_log%message(log_buf)
+          write(log_buf, '(A12,A3,E15.7,3x,E15.7,3x,E15.7)') &
+               step_str, ' | ', this%p0, this%flux_start, this%flux_final
+          call neko_log%message(log_buf)
+       end if
+
+       ! The net flux that is left counts as a residual of its own
+       if (kit .ge. this%min_subiter .and. rnorm .le. res_target .and. &
+            abs(this%flux_final) .le. res_target) then
           converged = .true.
           exit
        end if
@@ -1479,6 +1752,9 @@ contains
     write(log_buf, '(A,E15.9,A,E15.9)') 'Interface res. :   ', rnorm, &
          '   target ', res_target
     call neko_log%message(log_buf)
+    write(log_buf, '(A,E21.14,A,E15.7)') 'Fluid volume   :   ', &
+         this%c_Xh%volume, '   p0 ', this%p0
+    call neko_log%message(log_buf)
     write(log_buf, '(A,4(A,F7.2))') 'Time (s)       :   ', 'mesh', t_mesh, &
          '   fluid', t_fluid, '   solid', t_solid, '   total', &
          MPI_Wtime() - t0
@@ -1503,6 +1779,8 @@ contains
     if (stagnated) this%results_row%x(k + 2) = 2.0_rp
     this%results_row%x(k + 3) = rnorm
     this%results_row%x(k + 4) = real(MPI_Wtime() - t0, kind=rp)
+    this%results_row%x(k + 5) = this%c_Xh%volume
+    this%results_row%x(k + 6) = this%p0
     call this%results_file%write(this%results_row, time%t)
 
     call this%solid%output(real(time%t, kind=rp), time%tstep)
@@ -1534,6 +1812,15 @@ contains
     if (allocated(this%iqn_step_cols)) deallocate(this%iqn_step_cols)
     if (allocated(this%wgt)) deallocate(this%wgt)
     if (allocated(this%wgt_area)) deallocate(this%wgt_area)
+    if (allocated(this%facet_if)) deallocate(this%facet_if)
+    if (allocated(this%nda)) deallocate(this%nda)
+    if (allocated(this%vs_p0)) deallocate(this%vs_p0)
+    if (allocated(this%sig_p0)) deallocate(this%sig_p0)
+    if (this%volume_constraint) then
+       do i = 1, 3
+          call this%bdry_nda(i)%free()
+       end do
+    end if
     if (allocated(this%sig)) deallocate(this%sig)
     call this%buf_f%free()
     call this%buf_s%free()

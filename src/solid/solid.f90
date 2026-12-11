@@ -190,6 +190,9 @@ module solid
      !> Work fields of the conjugate gradient solver, one per displacement
      !! component.
      type(field_t) :: cg_r(3), cg_z(3), cg_p(3), cg_w(3)
+     !> Load of an interface stress and the displacement response of the
+     !! trial state to it, see solve_load_response.
+     type(field_t) :: zf(3), zl(3)
      integer :: newton_max_iter
      real(kind=rp) :: newton_abs_tol
      real(kind=rp) :: newton_rel_tol
@@ -248,6 +251,11 @@ module solid
           solid_set_interface_stress
      procedure, pass(this) :: set_interface_robin => &
           solid_set_interface_robin
+     procedure, pass(this) :: solve_load_response => &
+          solid_solve_load_response
+     procedure, pass(this) :: add_load_response => solid_add_load_response
+     procedure, pass(this) :: velocity_per_displacement => &
+          solid_velocity_per_displacement
      procedure, pass(this) :: monitor_value => solid_monitor_value
      procedure, pass(this) :: write_fields => solid_write_fields
      procedure, pass(this) :: output => solid_output
@@ -376,6 +384,8 @@ contains
        call this%cg_z(c)%init(this%dm, 'solid_cg_z')
        call this%cg_p(c)%init(this%dm, 'solid_cg_p')
        call this%cg_w(c)%init(this%dm, 'solid_cg_w')
+       call this%zl(c)%init(this%dm, 'solid_zl')
+       call this%zf(c)%init(this%dm, 'solid_zf')
        call this%proj_xbar(c)%init(this%dm, 'solid_proj_xbar')
     end do
     call this%rob_diag%init(this%dm, 'solid_rob_diag')
@@ -1367,6 +1377,79 @@ contains
     call this%newton(dt, .true., 1.0_rp)
   end subroutine solid_solve_trial
 
+  !> Linear response of the trial state to an interface stress:
+  !! K_T zl = F_interface(sig), with the tangent of the last trial solve
+  !! (solve_trial must have been called in this time step), solved to the
+  !! relative tolerance of the Newton iteration. The load of the stress is
+  !! kept in zf. The trial state and the interface load that is set are not
+  !! changed.
+  !! @param sig Stress at the interface facet nodes, as in
+  !! set_interface_stress.
+  !! @param iter Number of CG iterations taken.
+  subroutine solid_solve_load_response(this, sig, iter)
+    class(solid_t), intent(inout), target :: this
+    real(kind=rp), intent(in) :: sig(6, this%n_if)
+    integer, intent(out) :: iter
+    integer :: n, c
+
+    n = this%dm%size()
+    ! The load of sig in zf, the load that was set back in fif
+    do c = 1, 3
+       call field_copy(this%zl(c), this%fif(c), n)
+    end do
+    call this%set_interface_stress(sig)
+    do c = 1, 3
+       call field_copy(this%zf(c), this%fif(c), n)
+       call field_copy(this%fif(c), this%zl(c), n)
+       call field_copy(this%r(c), this%zf(c), n)
+       call field_rzero(this%dd(c), n)
+    end do
+    call this%gs%op(this%r(1)%x, this%r(2)%x, this%r(3)%x, n, GS_OP_ADD)
+    call this%bc_projector%apply(this%r(1)%x, this%r(2)%x, this%r(3)%x, n)
+    this%ksp_abs_tol = this%newton_rel_tol * this%norm(this%r)
+    if (this%pc_coupled) then
+       call this%pmg%update(this%dx, this%dy, this%dz, .true.)
+    end if
+    call this%pcg(iter)
+    do c = 1, 3
+       call field_copy(this%zl(c), this%dd(c), n)
+    end do
+  end subroutine solid_solve_load_response
+
+  !> Add a multiple of the stress of solve_load_response to the interface
+  !! load, and the same multiple of its response zl to the trial
+  !! displacement. The next solve_trial starts from there.
+  !! @param alpha The factor.
+  subroutine solid_add_load_response(this, alpha)
+    class(solid_t), intent(inout) :: this
+    real(kind=rp), intent(in) :: alpha
+    integer :: n, c
+
+    n = this%dm%size()
+    call field_add2s2(this%dx, this%zl(1), alpha, n)
+    call field_add2s2(this%dy, this%zl(2), alpha, n)
+    call field_add2s2(this%dz, this%zl(3), alpha, n)
+    do c = 1, 3
+       call field_add2s2(this%fif(c), this%zf(c), alpha, n)
+    end do
+  end subroutine solid_add_load_response
+
+  !> Change of the velocity handed to the fluid per change of the trial
+  !! displacement, for the time step dt.
+  function solid_velocity_per_displacement(this, dt) result(res)
+    class(solid_t), intent(in) :: this
+    real(kind=rp), intent(in) :: dt
+    real(kind=rp) :: res
+    real(kind=rp) :: b(0:2)
+
+    if (this%bdf_kinematics) then
+       b = this%bdf_coeffs(dt)
+       res = b(0) / dt
+    else
+       res = 2.0_rp / dt
+    end if
+  end function solid_velocity_per_displacement
+
   !> Solve the static problem with incremental loading.
   subroutine solid_solve_static(this)
     class(solid_t), intent(inout), target :: this
@@ -1717,6 +1800,8 @@ contains
        call this%cg_z(c)%free()
        call this%cg_p(c)%free()
        call this%cg_w(c)%free()
+       call this%zl(c)%free()
+       call this%zf(c)%free()
        call this%dd(c)%free()
        call this%fdead(c)%free()
        call this%fif(c)%free()
