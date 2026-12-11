@@ -1845,6 +1845,14 @@ The configuration uses the following parameters:
    velocity or the volume flow rate.
 * `log`, whether to print the flow-rate forcing log message each time the
   forcing is adjusted. Defaults to `true`.
+* `recompute_every`, used only with a moving mesh (`ale.enabled`): the number
+  of time steps between two computations of the unit forcing solution on the
+  current mesh. If zero or negative, it is not recomputed when the mesh
+  moves. Defaults to 1.
+* `projection_space_size`, used only with a moving mesh (`ale.enabled`) and a
+  positive `recompute_every`: the size of the projection space of the pressure
+  solve of the unit forcing solution. If zero or negative, no projection is
+  used. Defaults to 5.
 
 
 ## Full parameter table
@@ -1903,6 +1911,8 @@ concisely directly in the table.
 | `flow_rate_force.value`                            | Bulk velocity or volumetric flow rate.                                                            | Positive real                                               | -             |
 | `flow_rate_force.use_averaged_flow`                | Whether bulk velocity or volumetric flow rate is given by the `value` parameter.                  | `true` or `false`                                           | -             |
 | `flow_rate_force.log`                              | Whether to print the flow-rate forcing log message during the volume-flow adjustment.             | `true` or `false`                                           | `true`        |
+| `flow_rate_force.recompute_every`                  | Moving mesh only: time steps between two computations of the unit forcing solution, off if <= 0.  | Integer                                                     | 1             |
+| `flow_rate_force.projection_space_size`            | Moving mesh only: projection space size of the pressure solve of that solution, off if <= 0.      | Integer                                                     | 5             |
 | `freeze`                                           | Whether to fix the velocity field at initial conditions.                                          | `true` or `false`                                           | `false`       |
 | `strict_convergence`                               | Whether to enforce strict convergence in the linear solvers.                                      | `true` or `false`                                           | `false`       |
 | `allow_stabilization`                              | Whether to allow an initial stabilization phase before enforcing strict convergence.              | `true` or `false`                                           | `false`       |

@@ -74,6 +74,8 @@ module fluid_volflow
   use device_math, only : device_cfill, device_rzero, device_copy, &
        device_add2, device_add2s2, device_glsc2
   use device_mathops, only : device_opchsign
+  use field_math, only : field_add2, field_sub2
+  use projection, only : projection_t
   use gather_scatter, only : gs_t, GS_OP_ADD
   use json_module, only : json_file
   use json_utils, only : json_get, json_get_or_default, json_get_or_lookup
@@ -97,11 +99,28 @@ module fluid_volflow
      real(kind=rp) :: bdlag = 0d0 !< Pointless since we do not vary the timestep
      type(field_t) :: u_vol, v_vol, w_vol, p_vol
      real(kind=rp) :: domain_length, base_flow
+     !> Is the unit forcing solution recomputed on a moving mesh (ALE)?
+     !! All members below are used only then.
+     logical :: moving_mesh = .false.
+     !> Version of the metrics the unit forcing solution was computed on
+     integer :: metrics_version = 0
+     !> Time step the unit forcing solution was computed at
+     integer :: tstep = 0
+     !> Number of time steps between two computations
+     integer :: recompute_every = 1
+     !> Projection space of the pressure of the unit forcing solution
+     type(projection_t) :: proj_prs
+     !> Size of the projection space, not used if not positive
+     integer :: projection_dim = 5
    contains
      procedure, pass(this) :: init => fluid_vol_flow_init
      procedure, pass(this) :: free => fluid_vol_flow_free
      procedure, pass(this) :: adjust => fluid_vol_flow
      procedure, private, pass(this) :: compute => fluid_vol_flow_compute
+     procedure, private, pass(this) :: init_moving_mesh => &
+          fluid_vol_flow_init_moving_mesh
+     procedure, private, pass(this) :: compute_base_flow => &
+          fluid_vol_flow_compute_base_flow
   end type fluid_volflow_t
 
 contains
@@ -110,7 +129,7 @@ contains
     class(fluid_volflow_t), intent(inout) :: this
     type(dofmap_t), target, intent(in) :: dm_Xh
     type(json_file), intent(inout) :: params
-    logical average, log_output
+    logical average, log_output, ale_enabled
     integer :: direction
     real(kind=rp) :: rate
 
@@ -135,9 +154,46 @@ contains
        call this%v_vol%init(dm_Xh, 'v_vol')
        call this%w_vol%init(dm_Xh, 'w_vol')
        call this%p_vol%init(dm_Xh, 'p_vol')
+
+       call json_get_or_default(params, 'ale.enabled', ale_enabled, .false.)
+       if (ale_enabled) call this%init_moving_mesh(dm_Xh, params)
     end if
 
   end subroutine fluid_vol_flow_init
+
+  !> Set up what the flow adjustment needs on a moving mesh.
+  !! @details Nothing is set up if `flow_rate_force.recompute_every` is not
+  !! positive. The length of the domain in the flow direction is taken
+  !! here, from the mesh as read, since the extent of the deformed mesh can
+  !! differ from it.
+  subroutine fluid_vol_flow_init_moving_mesh(this, dm_Xh, params)
+    class(fluid_volflow_t), intent(inout) :: this
+    type(dofmap_t), intent(in) :: dm_Xh
+    type(json_file), intent(inout) :: params
+    integer :: n
+
+    call json_get_or_default(params, 'flow_rate_force.recompute_every', &
+         this%recompute_every, 1)
+    this%moving_mesh = this%recompute_every .gt. 0
+    if (.not. this%moving_mesh) return
+
+    call json_get_or_default(params, 'flow_rate_force.projection_space_size', &
+         this%projection_dim, 5)
+    if (this%projection_dim .gt. 0) then
+       call this%proj_prs%init(dm_Xh%size(), this%projection_dim)
+    end if
+
+    n = dm_Xh%size()
+    select case (this%flow_dir)
+    case (1)
+       this%domain_length = glmax(dm_Xh%x%x, n) - glmin(dm_Xh%x%x, n)
+    case (2)
+       this%domain_length = glmax(dm_Xh%y%x, n) - glmin(dm_Xh%y%x, n)
+    case (3)
+       this%domain_length = glmax(dm_Xh%z%x, n) - glmin(dm_Xh%z%x, n)
+    end select
+
+  end subroutine fluid_vol_flow_init_moving_mesh
 
   subroutine fluid_vol_flow_free(this)
     class(fluid_volflow_t), intent(inout) :: this
@@ -146,12 +202,17 @@ contains
     call this%v_vol%free()
     call this%w_vol%free()
     call this%p_vol%free()
+    call this%proj_prs%free()
 
   end subroutine fluid_vol_flow_free
 
   !> Compute flow adjustment
   !! @brief Compute pressure and velocity using fractional step method.
   !! (Tombo splitting scheme).
+  !! @details On a moving mesh the pressure solve starts from the projection
+  !! onto the previous pressure solutions, if the projection space is used,
+  !! and the velocity is solved as an increment of the previous velocity
+  !! solution.
   subroutine fluid_vol_flow_compute(this, u_res, v_res, w_res, p_res, &
        ext_bdf, gs_Xh, c_Xh, rho, mu, bd, dt, &
        dp_projector, vel_projector, &
@@ -165,7 +226,7 @@ contains
     type(scalar_bc_projector_t), intent(inout) :: dp_projector
     class(vector_bc_projector_t), intent(inout) :: vel_projector
     class(ax_t), intent(in) :: Ax_vel
-    class(ax_t), intent(in) :: Ax_prs
+    class(ax_t), intent(inout) :: Ax_prs
     class(ksp_t), intent(inout) :: ksp_prs, ksp_vel
     class(pc_t), intent(inout) :: pc_prs, pc_vel
     real(kind=rp), intent(in) :: bd
@@ -179,6 +240,7 @@ contains
     type(ksp_monitor_t) :: ksp_results(4)
     type(field_t), pointer :: ta1, ta2, ta3
     integer :: temp_indices(3)
+    character(len=LOG_SIZE) :: log_buf
 
     call neko_scratch_registry%request_field(ta1, temp_indices(1), .false.)
     call neko_scratch_registry%request_field(ta2, temp_indices(2), .false.)
@@ -189,20 +251,22 @@ contains
          u_vol => this%u_vol, v_vol => this%v_vol, w_vol => this%w_vol)
 
       n = c_Xh%dof%size()
-      xlmin = glmin(c_Xh%dof%x%x, n)
-      xlmax = glmax(c_Xh%dof%x%x, n)
-      ylmin = glmin(c_Xh%dof%y%x, n) !  for Y!
-      ylmax = glmax(c_Xh%dof%y%x, n)
-      zlmin = glmin(c_Xh%dof%z%x, n) !  for Z!
-      zlmax = glmax(c_Xh%dof%z%x, n)
-      if (this%flow_dir .eq. 1) then
-         this%domain_length = xlmax - xlmin
-      end if
-      if (this%flow_dir .eq. 2) then
-         this%domain_length = ylmax - ylmin
-      end if
-      if (this%flow_dir .eq. 3) then
-         this%domain_length = zlmax - zlmin
+      if (.not. this%moving_mesh) then
+         xlmin = glmin(c_Xh%dof%x%x, n)
+         xlmax = glmax(c_Xh%dof%x%x, n)
+         ylmin = glmin(c_Xh%dof%y%x, n) !  for Y!
+         ylmax = glmax(c_Xh%dof%y%x, n)
+         zlmin = glmin(c_Xh%dof%z%x, n) !  for Z!
+         zlmax = glmax(c_Xh%dof%z%x, n)
+         if (this%flow_dir .eq. 1) then
+            this%domain_length = xlmax - xlmin
+         end if
+         if (this%flow_dir .eq. 2) then
+            this%domain_length = ylmax - ylmin
+         end if
+         if (this%flow_dir .eq. 3) then
+            this%domain_length = zlmax - zlmin
+         end if
       end if
 
       if (NEKO_BCKND_DEVICE .eq. 1) then
@@ -238,9 +302,19 @@ contains
 
       call gs_Xh%op(p_res, GS_OP_ADD)
       call dp_projector%apply(p_res%x, n)
+      if (this%moving_mesh .and. this%projection_dim .gt. 0) then
+         ! Start from the projection onto the previous solutions, whose
+         ! basis is first made orthonormal in the current operator
+         call this%proj_prs%reortho_basis(Ax_prs, c_Xh, gs_Xh, dp_projector, n)
+         call this%proj_prs%project_on(p_res%x, c_Xh, n)
+      end if
       call pc_prs%update()
       ksp_results(1) = ksp_prs%solve(Ax_prs, p_vol, p_res%x, n, &
            c_Xh, dp_projector, gs_Xh, prs_max_iter)
+      if (this%moving_mesh .and. this%projection_dim .gt. 0) then
+         call this%proj_prs%project_back(p_vol%x, Ax_prs, c_Xh, &
+              dp_projector, gs_Xh, n)
+      end if
 
       !   Compute velocity
 
@@ -288,6 +362,15 @@ contains
       end if
       c_Xh%ifh2 = .true.
 
+      if (this%moving_mesh) then
+         ! Residual of the previous velocity on the current mesh
+         call Ax_vel%compute_vector(ta1%x, ta2%x, ta3%x, &
+              u_vol%x, v_vol%x, w_vol%x, c_Xh, msh, c_Xh%Xh)
+         call field_sub2(u_res, ta1, n)
+         call field_sub2(v_res, ta2, n)
+         call field_sub2(w_res, ta3, n)
+      end if
+
       call rotate_cyc(u_res, v_res, w_res, 1, c_Xh)
       call gs_Xh%op(u_res%x, v_res%x, w_res%x, n, GS_OP_ADD)
       call rotate_cyc(u_res, v_res, w_res, 0, c_Xh)
@@ -295,12 +378,32 @@ contains
       call vel_projector%apply(u_res%x, v_res%x, w_res%x, n)
       call pc_vel%update()
 
-      ksp_results(2:4) = ksp_vel%solve_coupled(Ax_vel, &
-           u_vol, v_vol, w_vol, &
-           u_res%x, v_res%x, w_res%x, &
-           n, c_Xh, &
-           vel_projector, &
-           gs_Xh, vel_max_iter)
+      if (this%moving_mesh) then
+         ksp_results(2:4) = ksp_vel%solve_coupled(Ax_vel, &
+              ta1, ta2, ta3, &
+              u_res%x, v_res%x, w_res%x, &
+              n, c_Xh, &
+              vel_projector, &
+              gs_Xh, vel_max_iter)
+         call field_add2(u_vol, ta1, n)
+         call field_add2(v_vol, ta2, n)
+         call field_add2(w_vol, ta3, n)
+
+         if (this%log) then
+            write(log_buf, '(A,A3,A,I0,A,I0)') 'Flow rate   ', ' | ', &
+                 'Unit forcing solve, iterations: pressure ', &
+                 ksp_results(1)%iter, ', velocity ', &
+                 maxval(ksp_results(2:4)%iter)
+            call neko_log%message(log_buf)
+         end if
+      else
+         ksp_results(2:4) = ksp_vel%solve_coupled(Ax_vel, &
+              u_vol, v_vol, w_vol, &
+              u_res%x, v_res%x, w_res%x, &
+              n, c_Xh, &
+              vel_projector, &
+              gs_Xh, vel_max_iter)
+      end if
 
       if (NEKO_BCKND_DEVICE .eq. 1) then
          if (this%flow_dir .eq. 1) then
@@ -335,6 +438,36 @@ contains
     call neko_scratch_registry%relinquish_field(temp_indices)
   end subroutine fluid_vol_flow_compute
 
+  !> Flow rate of the unit forcing solution on the current mesh.
+  subroutine fluid_vol_flow_compute_base_flow(this, c_Xh)
+    class(fluid_volflow_t), intent(inout) :: this
+    type(coef_t), intent(in) :: c_Xh
+    integer :: n
+
+    n = c_Xh%dof%size()
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       select case (this%flow_dir)
+       case (1)
+          this%base_flow = device_glsc2(this%u_vol%x_d, c_Xh%B_d, n)
+       case (2)
+          this%base_flow = device_glsc2(this%v_vol%x_d, c_Xh%B_d, n)
+       case (3)
+          this%base_flow = device_glsc2(this%w_vol%x_d, c_Xh%B_d, n)
+       end select
+    else
+       select case (this%flow_dir)
+       case (1)
+          this%base_flow = glsc2(this%u_vol%x, c_Xh%B, n)
+       case (2)
+          this%base_flow = glsc2(this%v_vol%x, c_Xh%B, n)
+       case (3)
+          this%base_flow = glsc2(this%w_vol%x, c_Xh%B, n)
+       end select
+    end if
+    this%base_flow = this%base_flow / this%domain_length
+
+  end subroutine fluid_vol_flow_compute_base_flow
+
   !> Adjust flow volume
   !! @brief  Adjust flow volume at end of time step to keep flow rate fixed by
   !! adding an appropriate multiple of the linear solution to the Stokes
@@ -362,7 +495,7 @@ contains
     type(scalar_bc_projector_t), intent(inout) :: dp_projector
     class(vector_bc_projector_t), intent(inout) :: vel_projector
     class(ax_t), intent(in) :: Ax_vel
-    class(ax_t), intent(in) :: Ax_prs
+    class(ax_t), intent(inout) :: Ax_prs
     class(ksp_t), intent(inout) :: ksp_prs, ksp_vel
     class(pc_t), intent(inout) :: pc_prs, pc_vel
     integer, intent(in) :: prs_max_iter, vel_max_iter
@@ -389,6 +522,15 @@ contains
          ifcomp = 1.0_rp
       end if
 
+      ! On a moving mesh, recompute it also once every recompute_every
+      ! time steps, at the first call of the step.
+      if (this%moving_mesh) then
+         if (c_Xh%metrics_version .ne. this%metrics_version .and. &
+              time%tstep - this%tstep .ge. this%recompute_every) then
+            ifcomp = 1.0_rp
+         end if
+      end if
+
       this%dtlag = dt
       this%bdlag = ext_bdf%diffusion_coeffs%x(1)
 
@@ -401,6 +543,11 @@ contains
               dp_projector, vel_projector, &
               Ax_vel, Ax_prs, ksp_prs, ksp_vel, pc_prs, pc_vel, prs_max_iter, &
               vel_max_iter)
+         this%metrics_version = c_Xh%metrics_version
+         this%tstep = time%tstep
+      else if (this%moving_mesh) then
+         ! The mesh has moved since the base flow was evaluated
+         call this%compute_base_flow(c_Xh)
       end if
 
       if (NEKO_BCKND_DEVICE .eq. 1) then
