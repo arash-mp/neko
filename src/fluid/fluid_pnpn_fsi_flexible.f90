@@ -69,8 +69,11 @@ module fluid_pnpn_fsi_flexible
   use user_intf, only : user_t
   use checkpoint, only : chkp_t
   use checkpoint_payload, only : checkpoint_payload_t
-  use math, only : copy, glsc3, glsum
-  use device_math, only : device_copy
+  use math, only : copy, glsc3, glsum, glmin, glmax
+  use gs_ops, only : GS_OP_ADD
+  use krylov, only : ksp_t, ksp_monitor_t
+  use precon, only : pc_t, precon_factory
+  use device_math, only : device_copy, device_glsc3, device_cfill
   use comm, only : pe_rank, NEKO_COMM, MPI_REAL_PRECISION
   use file, only : file_t
   use vector, only : vector_t
@@ -173,6 +176,30 @@ module fluid_pnpn_fsi_flexible
      !! 38, 2006). One p0: the fluid must be one connected region.
      logical :: volume_constraint
      real(kind=rp) :: p0 = 0.0_rp
+
+     !> Added-mass model in the quasi-Newton update, see added_mass_model.
+     logical :: am_model = .false.
+     !> Solid impedance from the solid (automatic) or one given value.
+     logical :: am_auto = .true.
+     real(kind=rp) :: am_zs_value = 0.0_rp
+     !> Relative tolerance and iteration limit of the model solve.
+     real(kind=rp) :: am_tol = 1e-2_rp
+     integer :: am_max_iter = 100
+     !> Solid impedance at the fluid interface nodes, set once per step.
+     real(kind=rp), allocatable :: am_zs(:)
+     logical :: am_fresh = .false.
+     !> Time step of the current step.
+     real(kind=rp) :: am_dt = 0.0_rp
+     !> Right-hand side and solution of the model, and the sum of the
+     !! facet normals at the interface nodes.
+     type(field_t) :: am_b, am_phi, am_n(3)
+     !> Solver and preconditioner of the model, of the types of the
+     !! pressure solve.
+     class(ksp_t), allocatable :: am_ksp
+     class(pc_t), allocatable :: am_pc
+     type(json_file) :: am_pc_params
+     character(len=:), allocatable :: am_pc_type
+     type(ksp_monitor_t) :: am_mon
      !> Interface node of each node of the interface facets.
      integer, allocatable :: facet_if(:)
      !> Outward normal of the fluid times the surface weight at the
@@ -270,6 +297,10 @@ module fluid_pnpn_fsi_flexible
      procedure, pass(this), private :: constrain_volume => &
           flex_constrain_volume
      procedure, pass(this), private :: iqn_update => flex_iqn_update
+     procedure, pass(this), private :: added_mass_model => &
+          flex_added_mass_model
+     procedure, pass(this), private :: added_mass_impedance => &
+          flex_added_mass_impedance
      procedure, pass(this), private :: iqn_end_step => flex_iqn_end_step
      procedure, pass(this), private :: chkp_register => flex_chkp_register
      procedure, pass(this), private :: chkp_pack => flex_chkp_pack
@@ -325,6 +356,17 @@ contains
             this%am_length
     else
        write(log_buf, '(A)') 'Added mass length               : off'
+    end if
+    call neko_log%message(log_buf)
+    if (.not. this%am_model) then
+       write(log_buf, '(A)') 'Added mass model                : off'
+    else if (this%am_auto) then
+       write(log_buf, '(A,ES9.2)') 'Added mass model                : ' // &
+            'automatic impedance, tolerance ', this%am_tol
+    else
+       write(log_buf, '(A,ES9.2,A,ES9.2)') &
+            'Added mass model                : impedance ', &
+            this%am_zs_value, ', tolerance ', this%am_tol
     end if
     call neko_log%message(log_buf)
     write(log_buf, '(A,L1)') 'Volume constraint               : ', &
@@ -432,6 +474,51 @@ contains
             "'iqn_imvj'")
     end if
     this%imvj = method .eq. 'iqn_imvj'
+    call json_get_or_default(params, &
+         'fsi.subiteration.added_mass_model.enabled', this%am_model, .false.)
+    if (this%am_model) then
+       if (this%imvj) then
+          call neko_error('fsi.subiteration.added_mass_model needs ' // &
+               "method 'iqn_ils'")
+       end if
+       call json_get_or_default(params, &
+            'fsi.subiteration.added_mass_model.impedance', method, &
+            'automatic')
+       if (method .ne. 'automatic' .and. method .ne. 'manual') then
+          call neko_error('fsi.subiteration.added_mass_model.impedance ' // &
+               "must be 'automatic' or 'manual'")
+       end if
+       this%am_auto = method .eq. 'automatic'
+       if (.not. this%am_auto) then
+          call json_get(params, &
+               'fsi.subiteration.added_mass_model.impedance_value', &
+               this%am_zs_value)
+          if (this%am_zs_value .le. 0.0_rp) then
+             call neko_error('fsi.subiteration.added_mass_model.' // &
+                  'impedance_value must be positive')
+          end if
+       end if
+       call json_get_or_default(params, &
+            'fsi.subiteration.added_mass_model.tolerance', this%am_tol, &
+            1e-2_rp)
+       call json_get_or_default(params, &
+            'fsi.subiteration.added_mass_model.max_iterations', &
+            this%am_max_iter, 100)
+       ! Solver and preconditioner as for the pressure
+       call json_get(params, 'pressure_solver', this%am_pc_params)
+       call this%solver_factory(this%am_ksp, this%dm_Xh%size(), &
+            this%am_pc_params)
+       call json_get(params, 'pressure_solver.preconditioner.type', &
+            this%am_pc_type)
+       call json_get(params, 'pressure_solver.preconditioner', &
+            this%am_pc_params)
+       call this%am_b%init(this%dm_Xh, 'fsi_am_b')
+       call this%am_phi%init(this%dm_Xh, 'fsi_am_phi')
+       call this%am_n(1)%init(this%dm_Xh, 'fsi_am_nx')
+       call this%am_n(2)%init(this%dm_Xh, 'fsi_am_ny')
+       call this%am_n(3)%init(this%dm_Xh, 'fsi_am_nz')
+       allocate(this%am_zs(this%ale%bc_moving%msk(0)))
+    end if
     call json_get_or_default(params, 'fsi.subiteration.predictor_order', &
          this%predictor_order, 0)
     if (this%predictor_order .lt. 0 .or. this%predictor_order .gt. 2) then
@@ -1064,11 +1151,161 @@ contains
        c(j) = c(j) / rmat(j, j)
     end do
 
-    this%dvg = this%r
-    do j = 1, ncol
-       this%dvg = this%dvg + c(j) * this%iqn_w(:, :, j)
-    end do
+    if (this%am_model) then
+       ! The part of the residual that the columns do not explain goes
+       ! through the added-mass model; the columns keep their measured
+       ! change of the iterate, w - v.
+       this%dvg = this%r
+       do j = 1, ncol
+          this%dvg = this%dvg + c(j) * this%iqn_v(:, :, j)
+       end do
+       call this%added_mass_model(this%dvg)
+       do j = 1, ncol
+          this%dvg = this%dvg + c(j) * (this%iqn_w(:, :, j) - &
+               this%iqn_v(:, :, j))
+       end do
+    else
+       this%dvg = this%r
+       do j = 1, ncol
+          this%dvg = this%dvg + c(j) * this%iqn_w(:, :, j)
+       end do
+    end if
   end subroutine flex_iqn_update
+
+  !> Solid impedance at the fluid interface nodes for the added-mass
+  !! model: from the solid, or the given value.
+  subroutine flex_added_mass_impedance(this)
+    class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
+    character(len=LOG_SIZE) :: log_buf
+    integer :: n_f
+
+    n_f = size(this%am_zs)
+    if (this%am_auto) then
+       call this%solid%interface_impedance(this%am_dt)
+       call interface_evaluate(this%solid_to_fluid, this%am_zs, &
+            this%solid%imp, this%buf_f)
+    else
+       this%am_zs = this%am_zs_value
+    end if
+    if (glmin(this%am_zs, n_f) .le. 0.0_rp) then
+       call neko_error('pnpn_fsi_flexible: added-mass model with a ' // &
+            'non-positive solid impedance')
+    end if
+    write(log_buf, '(A,ES11.4,A,ES11.4)') &
+         'Added mass  | solid impedance min ', glmin(this%am_zs, n_f), &
+         '   max ', glmax(this%am_zs, n_f)
+    call neko_log%message(log_buf)
+    this%am_fresh = .true.
+  end subroutine flex_added_mass_impedance
+
+  !> Added-mass model of the interface map: replaces an interface residual
+  !! x by the change of the iterate that removes it in the model.
+  !! @details In the model the solid answers a pressure change
+  !! \f$ \phi \f$ with the normal velocity \f$ \phi / Z_s \f$ (local
+  !! impedance \f$ Z_s \f$) and the fluid answers a change of the normal
+  !! interface velocity with the pressure of its added mass. This gives one
+  !! Poisson problem with a Robin term on the interface \f$ \Gamma \f$,
+  !! \f[ \int \frac{1}{\rho} \nabla \phi \cdot \nabla q +
+  !!     \frac{b_0}{\Delta t} \int_\Gamma \frac{\phi q}{Z_s} =
+  !!     -\frac{b_0}{\Delta t} \int_\Gamma (x \cdot n) q, \f]
+  !! and \f$ x \leftarrow x + (\phi / Z_s) n \f$. The Robin term is a
+  !! mass term at the interface nodes (h2), so the operator and the
+  !! preconditioner are the ones of the pressure with other coefficients.
+  !! The model only steers the iteration; the converged state does not
+  !! depend on it.
+  !! @param x Interface vector at the moving boundary nodes.
+  !! @note Device port: the right-hand side, the coefficient h2 and the
+  !! normals are filled on the host at the interface facet nodes and
+  !! copied, the solve runs on the device, the solution is copied back.
+  subroutine flex_added_mass_model(this, x)
+    class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
+    real(kind=rp), intent(inout) :: x(:, :)
+    real(kind=rp) :: bddt, a, nrm(3), bnorm
+    integer :: n, n_f, i, k, c, lx, idx(4)
+
+    if (.not. this%am_fresh) call this%added_mass_impedance()
+
+    n = this%dm_Xh%size()
+    n_f = this%ale%bc_moving%msk(0)
+    lx = this%Xh%lx
+    bddt = this%ext_bdf%diffusion_coeffs%x(1) / this%am_dt
+
+    this%am_b%x = 0.0_rp
+    do c = 1, 3
+       this%am_n(c)%x = 0.0_rp
+    end do
+    this%c_Xh%h1 = 1.0_rp / this%rho%x(1, 1, 1, 1)
+    this%c_Xh%h2 = 0.0_rp
+    this%c_Xh%ifh2 = .true.
+    associate (bc => this%ale%bc_moving)
+      do i = 1, size(this%facet_if)
+         k = bc%facet_node_msk(i)
+         idx = nonlinear_index(k, lx, lx, lx)
+         a = this%c_Xh%get_area(idx(1), idx(2), idx(3), idx(4), bc%facet(i))
+         nrm = this%c_Xh%get_normal(idx(1), idx(2), idx(3), idx(4), &
+              bc%facet(i))
+         this%am_b%x(k, 1, 1, 1) = this%am_b%x(k, 1, 1, 1) - &
+              bddt * a * dot_product(nrm, x(this%facet_if(i), :))
+         this%c_Xh%h2(k, 1, 1, 1) = this%c_Xh%h2(k, 1, 1, 1) + &
+              bddt * a / (this%am_zs(this%facet_if(i)) * &
+              this%c_Xh%B(k, 1, 1, 1))
+         do c = 1, 3
+            this%am_n(c)%x(k, 1, 1, 1) = this%am_n(c)%x(k, 1, 1, 1) + &
+                 a * nrm(c)
+         end do
+      end do
+    end associate
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       call device_cfill(this%c_Xh%h1_d, 1.0_rp / this%rho%x(1, 1, 1, 1), n)
+       call device_memcpy(this%c_Xh%h2, this%c_Xh%h2_d, n, HOST_TO_DEVICE, &
+            .false.)
+       do c = 1, 3
+          call this%am_n(c)%copy_from(HOST_TO_DEVICE, .false.)
+       end do
+       call this%am_b%copy_from(HOST_TO_DEVICE, .true.)
+    end if
+
+    call this%gs_Xh%op(this%am_b, GS_OP_ADD)
+    do c = 1, 3
+       call this%gs_Xh%op(this%am_n(c), GS_OP_ADD)
+    end do
+    call this%bcs_prs_projector%apply(this%am_b%x, n)
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       bnorm = sqrt(device_glsc3(this%am_b%x_d, this%c_Xh%mult_d, &
+            this%am_b%x_d, n))
+       do c = 1, 3
+          call this%am_n(c)%copy_from(DEVICE_TO_HOST, c .eq. 3)
+       end do
+    else
+       bnorm = sqrt(glsc3(this%am_b%x, this%c_Xh%mult, this%am_b%x, n))
+    end if
+    ! Nothing normal to the interface in x
+    if (bnorm .eq. 0.0_rp) return
+
+    ! Built at the first use, with the coefficients of the model
+    if (.not. allocated(this%am_pc)) then
+       call this%precon_factory_(this%am_pc, this%am_ksp, this%c_Xh, &
+            this%bcs_prs, this%am_pc_type, this%am_pc_params)
+    end if
+    call this%am_pc%update()
+
+    ! The solvers measure the residual in the norm sqrt(r.r / volume)
+    this%am_ksp%abs_tol = this%am_tol * bnorm / sqrt(this%c_Xh%volume)
+    this%am_mon = this%am_ksp%solve(this%Ax_prs, this%am_phi, this%am_b%x, &
+         n, this%c_Xh, this%bcs_prs_projector, this%gs_Xh, this%am_max_iter)
+    this%am_mon%name = 'Added mass'
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       call this%am_phi%copy_from(DEVICE_TO_HOST, .true.)
+    end if
+
+    do i = 1, n_f
+       k = this%ale%bc_moving%msk(i)
+       nrm = [this%am_n(1)%x(k, 1, 1, 1), this%am_n(2)%x(k, 1, 1, 1), &
+            this%am_n(3)%x(k, 1, 1, 1)]
+       x(i, :) = x(i, :) + this%am_phi%x(k, 1, 1, 1) / this%am_zs(i) * &
+            nrm / norm2(nrm)
+    end do
+  end subroutine flex_added_mass_model
 
   !> QR factorisation of the residual differences V by modified
   !! Gram-Schmidt, from the newest column (ncol) to the oldest. A column
@@ -1457,6 +1694,8 @@ contains
 
     n = this%dm_Xh%size()
     n_f = this%ale%bc_moving%msk(0)
+    this%am_dt = real(time%dt, kind=rp)
+    this%am_fresh = .false.
     ! wm^n for the Crank-Nicolson reposition
     call this%ale%snapshot_mesh_velocity()
 
@@ -1703,9 +1942,13 @@ contains
           end if
        else if (ncol .gt. 0) then
           call this%iqn_update(ncol)
+       else if (this%am_model) then
+          this%dvg = this%r
+          call this%added_mass_model(this%dvg)
        else
           this%dvg = this%relax * this%r
        end if
+       if (this%am_model) call this%am_mon%print_result(time%tstep)
 
        do i = 1, n_f
           k = this%ale%bc_moving%msk(i)
@@ -1856,6 +2099,22 @@ contains
        end do
     end if
     if (allocated(this%sig)) deallocate(this%sig)
+    if (this%am_model) then
+       call this%am_b%free()
+       call this%am_phi%free()
+       do i = 1, 3
+          call this%am_n(i)%free()
+       end do
+       if (allocated(this%am_zs)) deallocate(this%am_zs)
+       if (allocated(this%am_ksp)) then
+          call this%am_ksp%free()
+          deallocate(this%am_ksp)
+       end if
+       if (allocated(this%am_pc)) then
+          call this%am_pc%free()
+          deallocate(this%am_pc)
+       end if
+    end if
     call this%buf_f%free()
     call this%buf_s%free()
     call this%vg_x%free()

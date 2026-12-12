@@ -118,6 +118,9 @@ module solid
      logical :: bdf_kinematics = .false.
      !> Velocity of the trial state handed to the fluid.
      type(field_t) :: vfx, vfy, vfz
+     !> Impedance of the solid surface at the interface facet nodes, zero
+     !! elsewhere, see interface_impedance.
+     type(field_t) :: imp
      !> Committed displacement and velocity one level older, the time step
      !! of the last trial and of the last committed step, and the number of
      !! committed steps.
@@ -256,6 +259,8 @@ module solid
      procedure, pass(this) :: add_load_response => solid_add_load_response
      procedure, pass(this) :: velocity_per_displacement => &
           solid_velocity_per_displacement
+     procedure, pass(this) :: interface_impedance => &
+          solid_interface_impedance
      procedure, pass(this) :: monitor_value => solid_monitor_value
      procedure, pass(this) :: write_fields => solid_write_fields
      procedure, pass(this) :: output => solid_output
@@ -362,6 +367,7 @@ contains
     call this%vz_n%init(this%dm, 'solid_vz_n')
     call this%acx_n%init(this%dm, 'solid_acx_n')
     call this%vfx%init(this%dm, 'solid_vfx')
+    call this%imp%init(this%dm, 'solid_impedance')
     call this%vfy%init(this%dm, 'solid_vfy')
     call this%vfz%init(this%dm, 'solid_vfz')
     call this%dx_nm%init(this%dm, 'solid_dx_nm')
@@ -1450,6 +1456,58 @@ contains
     end if
   end function solid_velocity_per_displacement
 
+  !> Impedance of the solid surface, traction change per velocity change,
+  !! at the nodes of the interface facets, in the field `imp`.
+  !! @details The estimate is local: the diagonal of the operator of the
+  !! time step, \f$ (\lambda + 2 \mu) A + c_m \rho B \f$ with the mass
+  !! coefficient \f$ c_m \f$ of the last solve, over the surface weight of
+  !! the node and the velocity change per displacement change of the time
+  !! scheme. A diagonal entry is never below the true stiffness of the
+  !! node with its neighbours free, so the estimate is on the stiff side.
+  !! solve_trial must have been called before.
+  !! @param dt Time step.
+  !! @note Device port: computed on the host once per time step from the
+  !! host copies of the geometry of the (fixed) solid mesh, then copied.
+  subroutine solid_interface_impedance(this, dt)
+    class(solid_t), intent(inout) :: this
+    real(kind=rp), intent(in) :: dt
+    real(kind=rp) :: d, area, vpd
+    integer :: m, k, q, lx, idx(4)
+
+    if (this%pc_mass_coef .lt. 0.0_rp) then
+       call neko_error('solid: interface_impedance needs a dynamic ' // &
+            'solve first')
+    end if
+    lx = this%Xh%lx
+    vpd = this%velocity_per_displacement(dt)
+    this%imp%x = 0.0_rp
+    do m = 1, this%n_if
+       k = this%bc_interface%facet_node_msk(m)
+       idx = nonlinear_index(k, lx, lx, lx)
+       d = 0.0_rp
+       do q = 1, lx
+          d = d + &
+               this%coef%G11(q, idx(2), idx(3), idx(4)) * &
+               this%Xh%dxt(idx(1), q)**2 + &
+               this%coef%G22(idx(1), q, idx(3), idx(4)) * &
+               this%Xh%dyt(idx(2), q)**2 + &
+               this%coef%G33(idx(1), idx(2), q, idx(4)) * &
+               this%Xh%dzt(idx(3), q)**2
+       end do
+       area = this%coef%get_area(idx(1), idx(2), idx(3), idx(4), &
+            this%bc_interface%facet(m))
+       ! A node on two interface facets of one element takes the softer one
+       d = ((this%mat%lambda + 2.0_rp * this%mat%mu) * d + &
+            this%pc_mass_coef * this%mat%rho * &
+            this%coef%B(idx(1), idx(2), idx(3), idx(4))) / (area * vpd)
+       if (this%imp%x(k, 1, 1, 1) .gt. 0.0_rp) then
+          d = min(d, this%imp%x(k, 1, 1, 1))
+       end if
+       this%imp%x(k, 1, 1, 1) = d
+    end do
+    call this%imp%copy_from(HOST_TO_DEVICE, .true.)
+  end subroutine solid_interface_impedance
+
   !> Solve the static problem with incremental loading.
   subroutine solid_solve_static(this)
     class(solid_t), intent(inout), target :: this
@@ -1860,6 +1918,7 @@ contains
     call this%vz_n%free()
     call this%acx_n%free()
     call this%vfx%free()
+    call this%imp%free()
     call this%vfy%free()
     call this%vfz%free()
     call this%dx_nm%free()
