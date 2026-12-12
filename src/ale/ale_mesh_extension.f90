@@ -50,7 +50,11 @@
 !! geometry into the coefficients of the extension, which then stay fixed
 !! until the next call, so the extension is linear in the boundary
 !! velocity during the sub-iterations of a step.
-!! CPU only.
+!!
+!! - `explicit`: no solve. Every node follows the rigid motion of the
+!!   nearest node of the moving boundary, blended to zero towards the
+!!   fixed boundaries, see ale_explicit_extension. The stiffness, the
+!!   solver settings and `update_geometry` play no part.
 module ale_mesh_extension
   use num_types, only : rp
   use json_module, only : json_file
@@ -65,6 +69,7 @@ module ale_mesh_extension
   use vector_bc_projector, only : segregated_vector_bc_projector_t
   use projection, only : projection_t
   use ale_manager, only : ale_manager_t, compute_stiffness_ale
+  use ale_explicit_extension, only : ale_explicit_extension_t
   use field_math, only : field_rzero, field_add2, field_copy, field_cmult, &
        field_add2s2
   use utils, only : neko_error
@@ -84,11 +89,14 @@ module ale_mesh_extension
   private
 
   !> The equations of the extension.
-  integer, parameter, public :: ALE_EXT_LAPLACE = 1, ALE_EXT_ELASTICITY = 2
+  integer, parameter, public :: ALE_EXT_LAPLACE = 1, ALE_EXT_ELASTICITY = 2, &
+       ALE_EXT_EXPLICIT = 3
 
   type, public :: ale_mesh_extension_t
-     !> ALE_EXT_LAPLACE or ALE_EXT_ELASTICITY.
+     !> ALE_EXT_LAPLACE, ALE_EXT_ELASTICITY or ALE_EXT_EXPLICIT.
      integer :: equation = ALE_EXT_LAPLACE
+     !> The extension without a solve (`explicit`).
+     type(ale_explicit_extension_t) :: explicit
      !> Coefficients of the mesh at the last `update_geometry`, with
      !! h1 = stiffness.
      type(coef_t) :: coef
@@ -139,6 +147,8 @@ module ale_mesh_extension
           ale_mesh_extension_update_geometry
      procedure, pass(this) :: solve => ale_mesh_extension_solve
      procedure, pass(this) :: free => ale_mesh_extension_free
+     procedure, pass(this), private :: set_boundary_values => &
+          ale_mesh_extension_set_boundary_values
      procedure, pass(this), private :: solve_laplace => &
           ale_mesh_extension_solve_laplace
      procedure, pass(this), private :: solve_elasticity => &
@@ -171,6 +181,7 @@ contains
     integer(c_size_t) :: ptr_size
     type(c_ptr) :: ptr
     real(kind=rp) :: dummy
+    logical :: rotation
 
     if (NEKO_BCKND_DEVICE .eq. 1 .and. NEKO_BCKND_CUDA .eq. 0 .and. &
          NEKO_BCKND_HIP .eq. 0) then
@@ -187,10 +198,20 @@ contains
     case ('elasticity')
        this%equation = ALE_EXT_ELASTICITY
        this%n_mon = 1
+    case ('explicit')
+       this%equation = ALE_EXT_EXPLICIT
+       this%n_mon = 0
     case default
        call neko_error("ale_mesh_extension: ale.extension.type must be " // &
-            "laplace or elasticity, got " // trim(equation))
+            "laplace, elasticity or explicit, got " // trim(equation))
     end select
+
+    if (this%equation .eq. ALE_EXT_EXPLICIT) then
+       call json_get_or_default(params, 'ale.extension.rotation', rotation, &
+            .true.)
+       call this%explicit%init(gs_h, ale%bc_moving, ale%bc_fixed, rotation)
+       return
+    end if
 
     ! Own copy of the geometry, with the mesh stiffness of the undeformed
     ! mesh in h1
@@ -279,6 +300,8 @@ contains
     class(ale_mesh_extension_t), intent(inout) :: this
     integer :: i, c, n, m_old
 
+    if (this%equation .eq. ALE_EXT_EXPLICIT) return
+
     n = this%coef%dof%size()
     call this%coef%recompute_metrics()
     call this%pc%update()
@@ -313,14 +336,40 @@ contains
     type(field_t), intent(inout) :: wx, wy, wz
     type(field_t), intent(in) :: vgx, vgy, vgz
     type(ale_manager_t), intent(in) :: ale
-    integer :: i, k, n
 
     call profiler_start_region('ALE mesh extension')
 
-    ! Lift: the previous solution with the new boundary values. Fixed nodes
-    ! are set last, so a node shared with a fixed boundary does not move.
+    if (this%equation .eq. ALE_EXT_EXPLICIT) then
+       call this%explicit%compute(wx, wy, wz, vgx, vgy, vgz)
+       call this%set_boundary_values(wx, wy, wz, vgx, vgy, vgz, ale)
+    else
+       ! Lift: the previous solution with the new boundary values
+       call this%set_boundary_values(wx, wy, wz, vgx, vgy, vgz, ale)
+       if (this%equation .eq. ALE_EXT_LAPLACE) then
+          call this%solve_laplace(wx, 1)
+          call this%solve_laplace(wy, 2)
+          call this%solve_laplace(wz, 3)
+       else
+          call this%solve_elasticity(wx, wy, wz)
+       end if
+    end if
+
+    call profiler_end_region('ALE mesh extension')
+  end subroutine ale_mesh_extension_solve
+
+  !> Set the mesh velocity on the boundaries: the interface velocity on the
+  !! moving boundary, zero on the fixed boundaries. Fixed nodes are set
+  !! last, so a node shared with a fixed boundary does not move.
+  subroutine ale_mesh_extension_set_boundary_values(this, wx, wy, wz, &
+       vgx, vgy, vgz, ale)
+    class(ale_mesh_extension_t), intent(inout) :: this
+    type(field_t), intent(inout) :: wx, wy, wz
+    type(field_t), intent(in) :: vgx, vgy, vgz
+    type(ale_manager_t), intent(in) :: ale
+    integer :: i, k, n
+
     if (NEKO_BCKND_DEVICE .eq. 1) then
-       n = this%coef%dof%size()
+       n = wx%dof%size()
        associate (mov => ale%bc_moving, fix => ale%bc_fixed)
          call device_masked_copy_0(wx%x_d, vgx%x_d, mov%msk_d, n, mov%msk(0))
          call device_masked_copy_0(wy%x_d, vgy%x_d, mov%msk_d, n, mov%msk(0))
@@ -348,17 +397,7 @@ contains
           wz%x(k, 1, 1, 1) = 0.0_rp
        end do
     end if
-
-    if (this%equation .eq. ALE_EXT_LAPLACE) then
-       call this%solve_laplace(wx, 1)
-       call this%solve_laplace(wy, 2)
-       call this%solve_laplace(wz, 3)
-    else
-       call this%solve_elasticity(wx, wy, wz)
-    end if
-
-    call profiler_end_region('ALE mesh extension')
-  end subroutine ale_mesh_extension_solve
+  end subroutine ale_mesh_extension_set_boundary_values
 
   !> Laplace correction of one lifted component.
   !! @param w The lifted mesh velocity component, corrected on exit.
@@ -661,6 +700,7 @@ contains
        call this%Ax%free()
        deallocate(this%Ax)
     end if
+    call this%explicit%free()
     call this%bc_projector%free()
     call this%rhs%free()
     call this%corr%free()

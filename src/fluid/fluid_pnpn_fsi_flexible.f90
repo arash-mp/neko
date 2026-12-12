@@ -45,7 +45,8 @@
 module fluid_pnpn_fsi_flexible
   use fluid_pnpn, only : fluid_pnpn_t
   use solid, only : solid_t
-  use ale_mesh_extension, only : ale_mesh_extension_t, ALE_EXT_ELASTICITY
+  use ale_mesh_extension, only : ale_mesh_extension_t, ALE_EXT_ELASTICITY, &
+       ALE_EXT_EXPLICIT
   use ale_routines_cpu, only : update_ale_mesh_bdf_cpu
   use ale_routines_device, only : update_ale_mesh_bdf_device
   use global_interpolation, only : global_interpolation_t
@@ -252,6 +253,8 @@ module fluid_pnpn_fsi_flexible
      procedure, pass(this), private :: assemble_rhs_iterate => &
           flex_assemble_rhs_iterate
      procedure, pass(this), private :: advance_mesh => flex_advance_mesh
+     procedure, pass(this), private :: set_extension_base => &
+          flex_set_extension_base
      procedure, pass(this), private :: transfer_stress => flex_transfer_stress
      procedure, pass(this), private :: transfer_velocity => &
           flex_transfer_velocity
@@ -336,6 +339,9 @@ contains
     call neko_log%message(log_buf)
     if (this%extension%equation .eq. ALE_EXT_ELASTICITY) then
        write(log_buf, '(A)') 'Mesh extension                  : elasticity'
+    else if (this%extension%equation .eq. ALE_EXT_EXPLICIT) then
+       write(log_buf, '(A,L1)') 'Mesh extension                  : ' // &
+            'explicit, rotation ', this%extension%explicit%rotation
     else
        write(log_buf, '(A)') 'Mesh extension                  : laplace'
     end if
@@ -1195,6 +1201,30 @@ contains
          this%vg_x, this%vg_y, this%vg_z, this%ale)
   end subroutine flex_solve_mesh_velocity
 
+  !> Give the explicit mesh extension the time scheme of the mesh of this
+  !! step, \f$ x^{n+1} = x_h + c_0 w^{n+1} \f$: xh is where `advance_mesh`
+  !! puts the mesh for a zero mesh velocity.
+  !! @note Leaves the mesh at xh and the mesh velocity zero. Both are set
+  !! again by the first sub-iteration: the explicit extension does not
+  !! start from the previous mesh velocity.
+  subroutine flex_set_extension_base(this, time)
+    class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
+    type(time_state_t), intent(in) :: time
+    real(kind=rp) :: beta(0:2), c0
+
+    if (this%solid%bdf_kinematics) then
+       beta = this%solid%bdf_coeffs(real(time%dt, kind=rp))
+       c0 = real(time%dt, kind=rp) / beta(0)
+    else
+       c0 = 0.5_rp * real(time%dt, kind=rp)
+    end if
+    call field_rzero(this%ale%wm_x)
+    call field_rzero(this%ale%wm_y)
+    call field_rzero(this%ale%wm_z)
+    call this%advance_mesh(time)
+    call this%extension%explicit%set_base(this%dm_Xh, c0)
+  end subroutine flex_set_extension_base
+
   !> Copy the interface velocity iterate, which is kept on the host, to the
   !! moving boundary nodes of its device fields.
   !! @note Device port: one host to device copy of the interface values in
@@ -1487,6 +1517,10 @@ contains
           this%vg_y%x(k, 1, 1, 1) = this%dvg(i, 2)
           this%vg_z%x(k, 1, 1, 1) = this%dvg(i, 3)
        end do
+    end if
+
+    if (this%extension%equation .eq. ALE_EXT_EXPLICIT) then
+       call this%set_extension_base(time)
     end if
 
     converged = .false.

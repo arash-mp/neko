@@ -8,6 +8,7 @@ neko_fortran_SOURCES = \
 	ale/ale_scheme_bdf.f90\
 	ale/ale_scheme_cn.f90\
 	ale/ale_scheme_fctry.f90\
+	ale/ale_explicit_extension.f90\
 	ale/ale_mesh_extension.f90\
 	ale/bcknd/cpu/ale_routines_cpu.f90\
 	ale/bcknd/device/ale_routines_device.F90\
