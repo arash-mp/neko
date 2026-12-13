@@ -53,7 +53,7 @@ module fluid_pnpn_fsi_flexible
   use field, only : field_t
   use field_math, only : field_copy, field_rzero, field_cmult, field_add2, &
        field_sub2, field_col2, field_cadd, field_glsc2, &
-       field_masked_scatter_copy_0
+       field_masked_scatter_copy_0, field_masked_gather_copy_0
   use device, only : device_memcpy, HOST_TO_DEVICE, DEVICE_TO_HOST
   use operators, only : strain_rate
   use num_types, only : rp, dp, i8
@@ -69,11 +69,12 @@ module fluid_pnpn_fsi_flexible
   use user_intf, only : user_t
   use checkpoint, only : chkp_t
   use checkpoint_payload, only : checkpoint_payload_t
-  use math, only : copy, glsc3, glsum, glmin, glmax
+  use math, only : copy, glsc3, glsum, glmin, glmax, invcol2, cfill
   use gs_ops, only : GS_OP_ADD
   use krylov, only : ksp_t, ksp_monitor_t
   use precon, only : pc_t, precon_factory
-  use device_math, only : device_copy, device_glsc3, device_cfill
+  use device_math, only : device_copy, device_glsc3, device_cfill, &
+       device_invcol2
   use comm, only : pe_rank, NEKO_COMM, MPI_REAL_PRECISION
   use file, only : file_t
   use vector, only : vector_t
@@ -108,6 +109,11 @@ module fluid_pnpn_fsi_flexible
      !! previous time steps, then the ones of the current step.
      real(kind=rp), allocatable :: iqn_v(:, :, :), iqn_w(:, :, :)
      real(kind=rp), allocatable :: iqn_q(:, :, :)
+     !> Dot products of the columns of V with each other, and the number of
+     !! columns they are known for. Each sub-iteration adds the products
+     !! with its new column only.
+     real(kind=rp), allocatable :: iqn_g(:, :)
+     integer :: iqn_ng = 0
      !> Number of previous time steps whose columns are kept.
      integer :: iqn_reuse
      !> Number of columns of each kept step, oldest step first, and the
@@ -625,6 +631,8 @@ contains
     allocate(this%iqn_v(n_f, 3, this%max_subiter * (this%iqn_reuse + 1)))
     allocate(this%iqn_w(n_f, 3, this%max_subiter * (this%iqn_reuse + 1)))
     allocate(this%iqn_q(n_f, 3, this%max_subiter * (this%iqn_reuse + 1)))
+    allocate(this%iqn_g(this%max_subiter * (this%iqn_reuse + 1), &
+         this%max_subiter * (this%iqn_reuse + 1)))
     allocate(this%iqn_step_cols(this%iqn_reuse + 1))
     this%iqn_step_cols = 0
     this%r = 0.0_rp
@@ -1116,35 +1124,73 @@ contains
   !! @details With V and W the differences of the residual and of the solid
   !! velocity over the sub-iterations, find the c that minimises |r + V c|
   !! and set dv = r + W c, so that the new iterate is vs + W c. The
-  !! least-squares problem is solved by a QR factorisation of V, newest
+  !! least-squares problem is solved by the QR factorisation of V, newest
   !! column first. A column that is nearly linearly dependent on newer ones
-  !! is left out, see iqn_filter.
+  !! is left out, see iqn_filter. The factor R is computed from the dot
+  !! products of the columns, G = V^T V = R^T R, which are kept between the
+  !! sub-iterations and the time steps: an update costs the dot products of
+  !! the new columns with all columns and of all columns with the residual,
+  !! and Q is never formed. The filter bounds the condition of the kept
+  !! columns, so that R from G is accurate.
   !! @param ncol Number of columns in V and W.
-  !! @note Device port: the quasi-Newton method (this routine, iqn_qr,
-  !! mvj_apply, mvj_end_step, iqn_end_step and interface_dot) runs on the
-  !! host in a device build. It works on interface vectors only (interface
-  !! nodes times three, a few columns). It can be ported with device mapped
-  !! columns and device_glsc3. Not done: profile on a GPU first, the cost
-  !! to weigh is the copies in interface_evaluate and
-  !! push_interface_velocity in every sub-iteration.
+  !! @note Device port: the quasi-Newton method (this routine, mvj_apply,
+  !! mvj_end_step, iqn_end_step and interface_dot) runs on the host in a
+  !! device build. It works on interface vectors only (interface nodes
+  !! times three), with two dot products per column and update.
   subroutine flex_iqn_update(this, ncol)
     class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
     integer, intent(in) :: ncol
-    real(kind=rp) :: rmat(ncol, ncol), c(ncol)
+    real(kind=rp) :: rmat(ncol, ncol), c(ncol), y(ncol), qnorm2
     logical :: keep(ncol)
-    integer :: i, j
+    integer :: i, j, l
 
-    call this%iqn_qr(ncol, rmat, keep)
+    ! Dot products with the columns that are new since the last update
+    do j = this%iqn_ng + 1, ncol
+       do i = 1, j
+          this%iqn_g(i, j) = this%interface_dot(this%iqn_v(:, :, i), &
+               this%iqn_v(:, :, j))
+          this%iqn_g(j, i) = this%iqn_g(i, j)
+       end do
+    end do
+    this%iqn_ng = ncol
 
-    ! R c = -Q^T r. Column j depends on the newer columns i > j only, so
-    ! the substitution starts at the oldest kept column.
+    ! R of the Gram-Schmidt factorisation, newest column first:
+    ! rmat(i, j) = q_i . v_j for the kept columns i > j
+    rmat = 0.0_rp
+    do j = ncol, 1, -1
+       qnorm2 = this%iqn_g(j, j)
+       do i = ncol, j + 1, -1
+          if (.not. keep(i)) cycle
+          rmat(i, j) = this%iqn_g(i, j)
+          do l = ncol, i + 1, -1
+             rmat(i, j) = rmat(i, j) - rmat(l, i) * rmat(l, j)
+          end do
+          rmat(i, j) = rmat(i, j) / rmat(i, i)
+          qnorm2 = qnorm2 - rmat(i, j)**2
+       end do
+       keep(j) = qnorm2 .gt. this%iqn_filter**2 * this%iqn_g(j, j)
+       if (keep(j)) rmat(j, j) = sqrt(qnorm2)
+    end do
+
+    ! y = Q^T r from V^T r, newest column first, then R c = -y. Column j
+    ! depends on the newer columns i > j only, so the substitution starts
+    ! at the oldest kept column.
     this%iqn_nused = count(keep)
     this%iqn_nstored = ncol
 
+    y = 0.0_rp
+    do j = ncol, 1, -1
+       if (.not. keep(j)) cycle
+       y(j) = this%interface_dot(this%iqn_v(:, :, j), this%r)
+       do l = ncol, j + 1, -1
+          y(j) = y(j) - rmat(l, j) * y(l)
+       end do
+       y(j) = y(j) / rmat(j, j)
+    end do
     c = 0.0_rp
     do j = 1, ncol
        if (.not. keep(j)) cycle
-       c(j) = -this%interface_dot(this%iqn_q(:, :, j), this%r)
+       c(j) = -y(j)
        do i = 1, j - 1
           c(j) = c(j) - rmat(j, i) * c(i)
        end do
@@ -1214,14 +1260,17 @@ contains
   !! The model only steers the iteration; the converged state does not
   !! depend on it.
   !! @param x Interface vector at the moving boundary nodes.
-  !! @note Device port: the right-hand side, the coefficient h2 and the
-  !! normals are filled on the host at the interface facet nodes and
-  !! copied, the solve runs on the device, the solution is copied back.
+  !! @note Device port: the sums over the interface facets run on the host
+  !! and read the facet areas and normals there. Only vectors of the size
+  !! of the interface go to the device (five per call) and come back
+  !! (four); the fields are filled, summed and solved on the device.
   subroutine flex_added_mass_model(this, x)
     class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
     real(kind=rp), intent(inout) :: x(:, :)
     real(kind=rp) :: bddt, a, nrm(3), bnorm
-    integer :: n, n_f, i, k, c, lx, idx(4)
+    real(kind=rp) :: b_if(size(x, 1)), h2_if(size(x, 1)), phi_if(size(x, 1))
+    real(kind=rp) :: n_if(size(x, 1), 3)
+    integer :: n, n_f, i, m, k, c, lx, idx(4)
 
     if (.not. this%am_fresh) call this%added_mass_impedance()
 
@@ -1230,41 +1279,42 @@ contains
     lx = this%Xh%lx
     bddt = this%ext_bdf%diffusion_coeffs%x(1) / this%am_dt
 
-    this%am_b%x = 0.0_rp
-    do c = 1, 3
-       this%am_n(c)%x = 0.0_rp
-    end do
-    this%c_Xh%h1 = 1.0_rp / this%rho%x(1, 1, 1, 1)
-    this%c_Xh%h2 = 0.0_rp
-    this%c_Xh%ifh2 = .true.
+    ! Sums over the interface facets of each interface node
+    b_if = 0.0_rp
+    h2_if = 0.0_rp
+    n_if = 0.0_rp
     associate (bc => this%ale%bc_moving)
       do i = 1, size(this%facet_if)
          k = bc%facet_node_msk(i)
+         m = this%facet_if(i)
          idx = nonlinear_index(k, lx, lx, lx)
          a = this%c_Xh%get_area(idx(1), idx(2), idx(3), idx(4), bc%facet(i))
          nrm = this%c_Xh%get_normal(idx(1), idx(2), idx(3), idx(4), &
               bc%facet(i))
-         this%am_b%x(k, 1, 1, 1) = this%am_b%x(k, 1, 1, 1) - &
-              bddt * a * dot_product(nrm, x(this%facet_if(i), :))
-         this%c_Xh%h2(k, 1, 1, 1) = this%c_Xh%h2(k, 1, 1, 1) + &
-              bddt * a / (this%am_zs(this%facet_if(i)) * &
-              this%c_Xh%B(k, 1, 1, 1))
-         do c = 1, 3
-            this%am_n(c)%x(k, 1, 1, 1) = this%am_n(c)%x(k, 1, 1, 1) + &
-                 a * nrm(c)
-         end do
+         b_if(m) = b_if(m) - bddt * a * dot_product(nrm, x(m, :))
+         h2_if(m) = h2_if(m) + bddt * a / this%am_zs(m)
+         n_if(m, :) = n_if(m, :) + a * nrm
       end do
     end associate
-    if (NEKO_BCKND_DEVICE .eq. 1) then
-       call device_cfill(this%c_Xh%h1_d, 1.0_rp / this%rho%x(1, 1, 1, 1), n)
-       call device_memcpy(this%c_Xh%h2, this%c_Xh%h2_d, n, HOST_TO_DEVICE, &
-            .false.)
-       do c = 1, 3
-          call this%am_n(c)%copy_from(HOST_TO_DEVICE, .false.)
-       end do
-       call this%am_b%copy_from(HOST_TO_DEVICE, .true.)
-    end if
 
+    ! Coefficients of the model: h1 = 1 / rho, and the Robin term as the
+    ! mass term h2 = (bd / (dt Z_s)) area / B on the interface nodes
+    call scatter(this%am_n(1), h2_if)
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       call device_invcol2(this%am_n(1)%x_d, this%c_Xh%B_d, n)
+       call device_copy(this%c_Xh%h2_d, this%am_n(1)%x_d, n)
+       call device_cfill(this%c_Xh%h1_d, 1.0_rp / this%rho%x(1, 1, 1, 1), n)
+    else
+       call invcol2(this%am_n(1)%x, this%c_Xh%B, n)
+       call copy(this%c_Xh%h2, this%am_n(1)%x, n)
+       call cfill(this%c_Xh%h1, 1.0_rp / this%rho%x(1, 1, 1, 1), n)
+    end if
+    this%c_Xh%ifh2 = .true.
+
+    call scatter(this%am_b, b_if)
+    do c = 1, 3
+       call scatter(this%am_n(c), n_if(:, c))
+    end do
     call this%gs_Xh%op(this%am_b, GS_OP_ADD)
     do c = 1, 3
        call this%gs_Xh%op(this%am_n(c), GS_OP_ADD)
@@ -1273,17 +1323,21 @@ contains
     if (NEKO_BCKND_DEVICE .eq. 1) then
        bnorm = sqrt(device_glsc3(this%am_b%x_d, this%c_Xh%mult_d, &
             this%am_b%x_d, n))
-       do c = 1, 3
-          call this%am_n(c)%copy_from(DEVICE_TO_HOST, c .eq. 3)
-       end do
     else
        bnorm = sqrt(glsc3(this%am_b%x, this%c_Xh%mult, this%am_b%x, n))
     end if
     ! Nothing normal to the interface in x
     if (bnorm .eq. 0.0_rp) return
 
-    ! Built at the first use, with the coefficients of the model
+    ! Built at the first use, with the coefficients of the model. The
+    ! preconditioner reads them on the host when it is built.
     if (.not. allocated(this%am_pc)) then
+       if (NEKO_BCKND_DEVICE .eq. 1) then
+          call device_memcpy(this%c_Xh%h1, this%c_Xh%h1_d, n, &
+               DEVICE_TO_HOST, .false.)
+          call device_memcpy(this%c_Xh%h2, this%c_Xh%h2_d, n, &
+               DEVICE_TO_HOST, .true.)
+       end if
        call this%precon_factory_(this%am_pc, this%am_ksp, this%c_Xh, &
             this%bcs_prs, this%am_pc_type, this%am_pc_params)
     end if
@@ -1294,17 +1348,49 @@ contains
     this%am_mon = this%am_ksp%solve(this%Ax_prs, this%am_phi, this%am_b%x, &
          n, this%c_Xh, this%bcs_prs_projector, this%gs_Xh, this%am_max_iter)
     this%am_mon%name = 'Added mass'
-    if (NEKO_BCKND_DEVICE .eq. 1) then
-       call this%am_phi%copy_from(DEVICE_TO_HOST, .true.)
-    end if
 
-    do i = 1, n_f
-       k = this%ale%bc_moving%msk(i)
-       nrm = [this%am_n(1)%x(k, 1, 1, 1), this%am_n(2)%x(k, 1, 1, 1), &
-            this%am_n(3)%x(k, 1, 1, 1)]
-       x(i, :) = x(i, :) + this%am_phi%x(k, 1, 1, 1) / this%am_zs(i) * &
-            nrm / norm2(nrm)
+    call gather(phi_if, this%am_phi)
+    do c = 1, 3
+       call gather(n_if(:, c), this%am_n(c))
     end do
+    do i = 1, n_f
+       x(i, :) = x(i, :) + phi_if(i) / this%am_zs(i) * &
+            n_if(i, :) / norm2(n_if(i, :))
+    end do
+
+  contains
+
+    !> Set a field to the given values on the interface nodes and to zero
+    !! elsewhere.
+    subroutine scatter(f, vals)
+      type(field_t), intent(inout) :: f
+      real(kind=rp), intent(in) :: vals(:)
+
+      call field_rzero(f)
+      if (n_f .eq. 0) return
+      this%buf_f%x(1:n_f) = vals
+      if (NEKO_BCKND_DEVICE .eq. 1) then
+         call device_memcpy(this%buf_f%x, this%buf_f%x_d, n_f, &
+              HOST_TO_DEVICE, .true.)
+      end if
+      call field_masked_scatter_copy_0(f, this%buf_f%x, &
+           this%ale%bc_moving%msk, n, n_f)
+    end subroutine scatter
+
+    !> Values of a field on the interface nodes.
+    subroutine gather(vals, f)
+      real(kind=rp), intent(out) :: vals(:)
+      type(field_t), intent(inout) :: f
+
+      if (n_f .eq. 0) return
+      call field_masked_gather_copy_0(this%buf_f%x, f, &
+           this%ale%bc_moving%msk, n, n_f)
+      if (NEKO_BCKND_DEVICE .eq. 1) then
+         call device_memcpy(this%buf_f%x, this%buf_f%x_d, n_f, &
+              DEVICE_TO_HOST, .true.)
+      end if
+      vals = this%buf_f%x(1:n_f)
+    end subroutine gather
   end subroutine flex_added_mass_model
 
   !> QR factorisation of the residual differences V by modified
@@ -1369,6 +1455,8 @@ contains
     logical :: keep(ncol)
     integer :: i, j, n0, nnew, ndrop, nall
 
+    ! The columns start anew in the next step
+    this%iqn_ng = 0
     if (this%iqn_reuse .eq. 0) return
 
     call this%iqn_qr(ncol, rmat, keep)
@@ -1423,6 +1511,9 @@ contains
        nkeep = ncol - ndrop
        this%iqn_v(:, :, 1:nkeep) = this%iqn_v(:, :, ndrop + 1:ncol)
        this%iqn_w(:, :, 1:nkeep) = this%iqn_w(:, :, ndrop + 1:ncol)
+       this%iqn_g(1:nkeep, 1:nkeep) = this%iqn_g(ndrop + 1:ncol, &
+            ndrop + 1:ncol)
+       this%iqn_ng = max(this%iqn_ng - ndrop, 0)
        this%iqn_step_cols(1:this%iqn_nsteps - 1) = &
             this%iqn_step_cols(2:this%iqn_nsteps)
        this%iqn_nsteps = this%iqn_nsteps - 1
@@ -2086,6 +2177,7 @@ contains
     if (allocated(this%iqn_v)) deallocate(this%iqn_v)
     if (allocated(this%iqn_w)) deallocate(this%iqn_w)
     if (allocated(this%iqn_q)) deallocate(this%iqn_q)
+    if (allocated(this%iqn_g)) deallocate(this%iqn_g)
     if (allocated(this%iqn_step_cols)) deallocate(this%iqn_step_cols)
     if (allocated(this%wgt)) deallocate(this%wgt)
     if (allocated(this%wgt_area)) deallocate(this%wgt_area)

@@ -54,17 +54,19 @@ module solid
   use bc_list, only : bc_list_t
   use vector_bc_projector, only : segregated_vector_bc_projector_t
   use precon, only : pc_t, precon_factory
-  use math, only : vlsc3, rzero, cfill
+  use math, only : vlsc3, rzero, cfill, masked_gather_copy_0
   use field_math, only : field_rzero, field_copy, field_cmult, field_cmult2, &
        field_add2, field_add3, field_sub2, field_sub3, field_add2s1, &
-       field_add2s2, field_add3s2, field_addcol3
+       field_add2s2, field_add3s2, field_addcol3, &
+       field_masked_scatter_copy_0
   use utils, only : neko_error, nonlinear_index
+  use vector, only : vector_t
   use logger, only : neko_log, LOG_SIZE
   use neko_config, only : NEKO_BCKND_DEVICE, NEKO_BCKND_CUDA, NEKO_BCKND_HIP
   use device, only : device_map, device_unmap, device_memcpy, &
        HOST_TO_DEVICE, DEVICE_TO_HOST
   use device_math, only : device_rzero, device_cmult, device_vdot3, &
-       device_glsc2
+       device_glsc2, device_masked_gather_copy_0
   use, intrinsic :: iso_c_binding, only : c_ptr, c_null_ptr, c_associated
   use comm, only : NEKO_COMM, pe_rank, MPI_REAL_PRECISION
   use mpi_f08, only : MPI_Allreduce, MPI_IN_PLACE, MPI_MIN, MPI_MAX, &
@@ -171,6 +173,18 @@ module solid
      integer :: n_if = 0
      !> Reference coordinates of the interface facet nodes.
      real(kind=rp), allocatable :: if_x(:), if_y(:), if_z(:)
+     !> Number of nodes on the FSI interface on this rank (the mask of
+     !! bc_interface), and the position in it of each interface facet node.
+     integer :: n_if_nodes = 0
+     integer, allocatable :: if_pos(:)
+     !> Positions in H_flat of the displacement gradient of each interface
+     !! facet node (nine per node, the count in entry 0), and the buffer
+     !! they are gathered to.
+     integer, allocatable :: if_hmsk(:)
+     type(c_ptr) :: if_hmsk_d = c_null_ptr
+     type(vector_t) :: if_hbuf
+     !> Buffer for one value per interface node.
+     type(vector_t) :: if_buf
 
      !> Linear and nonlinear solver.
      type(ax_solid_t) :: tangent
@@ -595,6 +609,7 @@ contains
     real(kind=rp), allocatable :: value(:)
     real(kind=rp) :: area
     integer :: i, j, c, m, k, idx(4), n_bcs, lx
+    integer, allocatable :: pos(:)
     logical :: has_interface
 
     lx = this%Xh%lx
@@ -680,6 +695,37 @@ contains
        this%if_y(m) = this%dm%y%x(k, 1, 1, 1)
        this%if_z(m) = this%dm%z%x(k, 1, 1, 1)
     end do
+
+    allocate(this%if_pos(this%n_if))
+    allocate(this%if_hmsk(0:9 * this%n_if))
+    this%if_hmsk(0) = 9 * this%n_if
+    this%n_if_nodes = 0
+    if (this%n_if .eq. 0) return
+
+    this%n_if_nodes = this%bc_interface%msk(0)
+    allocate(pos(this%dm%size()))
+    pos = 0
+    do m = 1, this%n_if_nodes
+       pos(this%bc_interface%msk(m)) = m
+    end do
+    do m = 1, this%n_if
+       k = this%bc_interface%facet_node_msk(m)
+       if (pos(k) .eq. 0) then
+          call neko_error('solid: interface facet node not in the mask')
+       end if
+       this%if_pos(m) = pos(k)
+       do c = 1, 9
+          this%if_hmsk(9 * (m - 1) + c) = 9 * (k - 1) + c
+       end do
+    end do
+    deallocate(pos)
+    call this%if_hbuf%init(9 * this%n_if)
+    call this%if_buf%init(this%n_if_nodes)
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       call device_map(this%if_hmsk, this%if_hmsk_d, 9 * this%n_if + 1)
+       call device_memcpy(this%if_hmsk, this%if_hmsk_d, 9 * this%n_if + 1, &
+            HOST_TO_DEVICE, sync = .true.)
+    end if
   end subroutine solid_setup_bcs
 
   !> Find the node nearest to each point of `monitor_points`, to monitor
@@ -1691,27 +1737,34 @@ contains
   !! @param sig Fluid Cauchy stress at the interface facet nodes,
   !! sig(:, m) = (s11, s22, s33, s12, s13, s23).
   !! @note Device port: the facet loop runs on the host in a device build.
-  !! For StVK the displacement gradient H is copied device to host before
-  !! it (whole solid, 9 values per node), and the load is copied host to
-  !! device after it, in every sub-iteration. It can be ported with a
-  !! facet kernel. Not done: needs profiling on a GPU first.
+  !! For the nonlinear materials the displacement gradient at the interface
+  !! facet nodes is gathered on the device and copied to the host before
+  !! it, and the load at the interface nodes is copied to the device and
+  !! scattered there after it, in every sub-iteration. Only vectors of the
+  !! size of the interface are copied.
   subroutine solid_set_interface_stress(this, sig)
     class(solid_t), intent(inout) :: this
     real(kind=rp), intent(in) :: sig(6, this%n_if)
     real(kind=rp) :: F(3, 3), cof(3, 3), nda(3), nrm(3), area, t(3)
-    integer :: m, k, idx(4), lx, i
+    real(kind=rp) :: f_if(this%n_if_nodes, 3)
+    integer :: m, k, idx(4), lx, i, n
 
     lx = this%Xh%lx
-    do i = 1, 3
-       this%fif(i)%x = 0.0_rp
-    end do
+    n = this%dm%size()
     ! The loop below runs on the host and reads the displacement gradient
-    if (NEKO_BCKND_DEVICE .eq. 1 .and. &
-         this%mat%law .ne. SOLID_MATERIAL_LINEAR) then
-       call device_memcpy(this%H_flat, this%H_d, size(this%H_flat), &
-            DEVICE_TO_HOST, .true.)
+    if (this%mat%law .ne. SOLID_MATERIAL_LINEAR .and. this%n_if .gt. 0) then
+       if (NEKO_BCKND_DEVICE .eq. 1) then
+          call device_masked_gather_copy_0(this%if_hbuf%x_d, this%H_d, &
+               this%if_hmsk_d, 9 * n, 9 * this%n_if)
+          call device_memcpy(this%if_hbuf%x, this%if_hbuf%x_d, &
+               9 * this%n_if, DEVICE_TO_HOST, .true.)
+       else
+          call masked_gather_copy_0(this%if_hbuf%x, this%H_flat, &
+               this%if_hmsk, 9 * n, 9 * this%n_if)
+       end if
     end if
 
+    f_if = 0.0_rp
     do m = 1, this%n_if
        k = this%bc_interface%facet_node_msk(m)
        idx = nonlinear_index(k, lx, lx, lx)
@@ -1723,7 +1776,7 @@ contains
        if (this%mat%law .eq. SOLID_MATERIAL_LINEAR) then
           nda = nrm * area
        else
-          F = this%H(:, :, idx(1), idx(2), idx(3), idx(4))
+          F = reshape(this%if_hbuf%x(9 * (m - 1) + 1:9 * m), [3, 3])
           do i = 1, 3
              F(i, i) = F(i, i) + 1.0_rp
           end do
@@ -1744,12 +1797,19 @@ contains
        t(2) = sig(4, m) * nda(1) + sig(2, m) * nda(2) + sig(6, m) * nda(3)
        t(3) = sig(5, m) * nda(1) + sig(6, m) * nda(2) + sig(3, m) * nda(3)
 
-       this%fif(1)%x(k, 1, 1, 1) = this%fif(1)%x(k, 1, 1, 1) + t(1)
-       this%fif(2)%x(k, 1, 1, 1) = this%fif(2)%x(k, 1, 1, 1) + t(2)
-       this%fif(3)%x(k, 1, 1, 1) = this%fif(3)%x(k, 1, 1, 1) + t(3)
+       f_if(this%if_pos(m), :) = f_if(this%if_pos(m), :) + t
     end do
+
     do i = 1, 3
-       call this%fif(i)%copy_from(HOST_TO_DEVICE, i .eq. 3)
+       call field_rzero(this%fif(i))
+       if (this%n_if_nodes .eq. 0) cycle
+       this%if_buf%x = f_if(:, i)
+       if (NEKO_BCKND_DEVICE .eq. 1) then
+          call device_memcpy(this%if_buf%x, this%if_buf%x_d, &
+               this%n_if_nodes, HOST_TO_DEVICE, .true.)
+       end if
+       call field_masked_scatter_copy_0(this%fif(i), this%if_buf%x, &
+            this%bc_interface%msk, n, this%n_if_nodes)
     end do
   end subroutine solid_set_interface_stress
 
@@ -1880,6 +1940,14 @@ contains
        call this%bc_fixed(c)%free()
     end do
     call this%bc_interface%free()
+    if (c_associated(this%if_hmsk_d)) then
+       call device_unmap(this%if_hmsk, this%if_hmsk_d)
+       this%if_hmsk_d = c_null_ptr
+    end if
+    if (allocated(this%if_hmsk)) deallocate(this%if_hmsk)
+    if (allocated(this%if_pos)) deallocate(this%if_pos)
+    call this%if_hbuf%free()
+    call this%if_buf%free()
     nullify(this%tangent%H)
     nullify(this%tangent%mat)
     nullify(this%tangent%bdry)
