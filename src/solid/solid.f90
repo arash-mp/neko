@@ -197,6 +197,11 @@ module solid
      !! components together and replaces pc(1:3) for the type coupled_pmg.
      type(solid_pmg_t) :: pmg
      logical :: pc_coupled = .false.
+     !> The coupled preconditioner estimates its eigenvalues and tracks its
+     !! mode set at its next update. Set by commit, so this happens once
+     !! per time step, at its first linear solve; the state and the mass
+     !! coefficient change little or not at all within a step.
+     logical :: pmg_track = .true.
      character(len=:), allocatable :: pc_type
      type(json_file) :: pc_params
      !> Mass coefficient the preconditioner was built with.
@@ -1163,7 +1168,7 @@ contains
     real(kind=rp) :: rnorm_old, eta, eta_old, safeguard
     real(kind=rp) :: step, step_new, lo, hi, g, g_lo, g_hi, g_tol
     integer :: it, n, c, cg_iter, ls
-    logical :: converged, pmg_tracked
+    logical :: converged
     character(len=LOG_SIZE) :: log_buf
 
     n = this%dm%size()
@@ -1211,7 +1216,6 @@ contains
 
     this%last_ksp_iter = 0
     converged = .false.
-    pmg_tracked = .false.
     newton_tol = max(this%newton_abs_tol, this%newton_rel_tol * fnorm)
     this%last_tol = newton_tol
     call trial_residual()
@@ -1259,8 +1263,8 @@ contains
           ! The coupled preconditioner follows the linearisation state
           if (this%pc_coupled) then
              call this%pmg%update(this%dx, this%dy, this%dz, &
-                  .not. pmg_tracked)
-             pmg_tracked = .true.
+                  this%pmg_track)
+             this%pmg_track = .false.
           end if
           call this%pcg(cg_iter)
           this%last_ksp_iter = this%last_ksp_iter + cg_iter
@@ -1460,7 +1464,8 @@ contains
     call this%bc_projector%apply(this%r(1)%x, this%r(2)%x, this%r(3)%x, n)
     this%ksp_abs_tol = this%newton_rel_tol * this%norm(this%r)
     if (this%pc_coupled) then
-       call this%pmg%update(this%dx, this%dy, this%dz, .true.)
+       call this%pmg%update(this%dx, this%dy, this%dz, this%pmg_track)
+       this%pmg_track = .false.
     end if
     call this%pcg(iter)
     do c = 1, 3
@@ -1604,6 +1609,7 @@ contains
     call field_copy(this%vz_nm, this%vz_n, n)
     this%dt_prev = this%dt_trial
     this%n_commit = this%n_commit + 1
+    this%pmg_track = .true.
     if (this%time_scheme .eq. SOLID_GENALPHA) then
        do c = 1, 3
           call field_copy(this%s_n(c), this%s(c), n)
