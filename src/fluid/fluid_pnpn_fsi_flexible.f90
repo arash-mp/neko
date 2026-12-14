@@ -220,6 +220,8 @@ module fluid_pnpn_fsi_flexible
      !! through them in this time step.
      type(field_t) :: bdry_nda(3)
      real(kind=rp) :: flux_bdry = 0.0_rp
+     !> Net flux of `vs_p0` through the interface, on the trial mesh.
+     real(kind=rp) :: flux_p0 = 0.0_rp
      !> Net flux through all boundaries per interface area, with the solid
      !! velocity on the interface, before and after the last correction of
      !! p0.
@@ -302,6 +304,8 @@ module fluid_pnpn_fsi_flexible
           flex_set_boundary_weights
      procedure, pass(this), private :: constrain_volume => &
           flex_constrain_volume
+     procedure, pass(this), private :: remove_iterate_flux => &
+          flex_remove_iterate_flux
      procedure, pass(this), private :: iqn_update => flex_iqn_update
      procedure, pass(this), private :: added_mass_model => &
           flex_added_mass_model
@@ -1100,6 +1104,7 @@ contains
        call neko_error('pnpn_fsi_flexible: a uniform pressure does not ' // &
             'change the fluid volume')
     end if
+    this%flux_p0 = flux(2)
     this%flux_start = (flux(1) + this%flux_bdry) / this%if_area
     dp0 = -(flux(1) + this%flux_bdry) / flux(2)
     this%p0 = this%p0 + dp0
@@ -1119,6 +1124,46 @@ contains
          NEKO_COMM, ierr)
     this%flux_final = (flux(1) + this%flux_bdry) / this%if_area
   end subroutine flex_constrain_volume
+
+  !> Remove the net flux of the interface velocity iterate through the
+  !! boundary of the enclosed fluid.
+  !! @details The incompressible fluid cannot take up a net flux. The
+  !! pressure answers the flux \f$ F \f$ of the iterate with a level on the
+  !! interface of the order \f$ (H / \Delta t) F / A \f$ (\f$ H \f$ the
+  !! extent of the fluid, \f$ A \f$ the interface area), which the solid
+  !! turns into a net flux of its own that is far larger than
+  !! \f$ F \f$. The solid velocity is free of net flux after
+  !! constrain_volume, the update of the iterate is not, so the iterate
+  !! is corrected in the same direction as the solid velocity: the
+  !! response of the solid to a uniform pressure. The converged state has
+  !! no net flux and is not changed.
+  !! @note Uses the area weighted normals and the uniform pressure response
+  !! that constrain_volume left for this pass.
+  subroutine flex_remove_iterate_flux(this)
+    class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
+    real(kind=rp) :: flux, beta
+    integer :: i, k, ierr
+
+    flux = 0.0_rp
+    do i = 1, this%ale%bc_moving%msk(0)
+       k = this%ale%bc_moving%msk(i)
+       flux = flux + this%vg_x%x(k, 1, 1, 1) * this%nda(i, 1) + &
+            this%vg_y%x(k, 1, 1, 1) * this%nda(i, 2) + &
+            this%vg_z%x(k, 1, 1, 1) * this%nda(i, 3)
+    end do
+    call MPI_Allreduce(MPI_IN_PLACE, flux, 1, MPI_REAL_PRECISION, MPI_SUM, &
+         NEKO_COMM, ierr)
+    beta = (flux + this%flux_bdry) / this%flux_p0
+    do i = 1, this%ale%bc_moving%msk(0)
+       k = this%ale%bc_moving%msk(i)
+       this%vg_x%x(k, 1, 1, 1) = this%vg_x%x(k, 1, 1, 1) - &
+            beta * this%vs_p0(i, 1)
+       this%vg_y%x(k, 1, 1, 1) = this%vg_y%x(k, 1, 1, 1) - &
+            beta * this%vs_p0(i, 2)
+       this%vg_z%x(k, 1, 1, 1) = this%vg_z%x(k, 1, 1, 1) - &
+            beta * this%vs_p0(i, 3)
+    end do
+  end subroutine flex_remove_iterate_flux
 
   !> IQN-ILS update of the interface velocity iterate.
   !! @details With V and W the differences of the residual and of the solid
@@ -2047,6 +2092,7 @@ contains
           this%vg_y%x(k, 1, 1, 1) = this%vg_y%x(k, 1, 1, 1) + this%dvg(i, 2)
           this%vg_z%x(k, 1, 1, 1) = this%vg_z%x(k, 1, 1, 1) + this%dvg(i, 3)
        end do
+       if (this%volume_constraint) call this%remove_iterate_flux()
     end do
 
     if (stagnated) then
