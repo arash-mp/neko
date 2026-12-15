@@ -1668,8 +1668,6 @@ contains
     rho = this%rho%x(1, 1, 1, 1)
 
     call this%source_term%compute(time, extrapolate = .true.)
-    call this%bcs_vel%apply_vector(this%f_x%x, this%f_y%x, this%f_z%x, n, &
-         time, strong = .false.)
     call this%adv%compute_ale(this%u, this%v, this%w, this%ale%wm_x, &
          this%ale%wm_y, this%ale%wm_z, this%f_x, this%f_y, this%f_z, &
          this%Xh, this%c_Xh, n)
@@ -1679,6 +1677,11 @@ contains
     call field_cmult(this%f_x, rho, n)
     call field_cmult(this%f_y, rho, n)
     call field_cmult(this%f_z, rho, n)
+    ! The Neumann contributions are tractions and already include the
+    ! density, so they are added after the multiplication by rho, as in
+    ! fluid_pnpn_assemble_rhs.
+    call this%bcs_vel%apply_vector(this%f_x%x, this%f_y%x, this%f_z%x, n, &
+         time, strong = .false.)
     call field_add2(this%f_x, this%fx_bdf, n)
     call field_add2(this%f_y, this%fy_bdf, n)
     call field_add2(this%f_z, this%fz_bdf, n)
