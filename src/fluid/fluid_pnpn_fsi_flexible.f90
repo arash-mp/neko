@@ -398,14 +398,7 @@ contains
        write(log_buf, '(A)') 'Mesh extension                  : laplace'
     end if
     call neko_log%message(log_buf)
-    if (this%solid%output_every .gt. 0) then
-       write(log_buf, '(A,A,A,I0,A)') 'Output          : ', &
-            this%results_name, '   solid fld every ', &
-            this%solid%output_every, ' steps'
-    else
-       write(log_buf, '(A,A,A)') 'Output          : ', this%results_name, &
-            '   solid fld: off'
-    end if
+    write(log_buf, '(A,A)') 'Output          : ', this%results_name
     call neko_log%message(log_buf)
     call neko_log%end_section()
   end subroutine flex_log_settings
@@ -546,7 +539,7 @@ contains
     end if
     if (params%valid_path('fsi.solid_output_every')) then
        call neko_error('case.fluid.fsi.solid_output_every no longer ' // &
-            'exists: set case.solid.output_every')
+            'exists: set case.solid.output_control and output_value')
     end if
 
     ! Time series file. The name as given, with the csv suffix added if it
@@ -804,7 +797,8 @@ contains
 
     r = this%iqn_reuse + 1
     maxcol = this%max_subiter * r
-    this%chkp_state(1) = real(this%solid%output_count, kind=rp)
+    ! Entry 1 is not used (it was the solid output counter)
+    this%chkp_state(1) = 0.0_rp
     this%chkp_state(2) = real(this%n_hist, kind=rp)
     this%chkp_state(3:5) = this%dt_hist
     this%chkp_state(6) = real(this%iqn_nsteps, kind=rp)
@@ -848,7 +842,6 @@ contains
 
     r = this%iqn_reuse + 1
     maxcol = this%max_subiter * r
-    this%solid%output_count = nint(this%chkp_state(1))
     this%n_hist = nint(this%chkp_state(2))
     this%dt_hist = this%chkp_state(3:5)
     this%iqn_nsteps = nint(this%chkp_state(6))
@@ -2199,8 +2192,6 @@ contains
     this%results_row%x(k + 5) = this%c_Xh%volume
     this%results_row%x(k + 6) = this%p0
     call this%results_file%write(this%results_row, time%t)
-
-    call this%solid%output(real(time%t, kind=rp), time%tstep)
 
     call this%chkp_pack()
   end subroutine fluid_flex_step

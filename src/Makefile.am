@@ -346,6 +346,7 @@ neko_fortran_SOURCES = \
 	solid/solid_amg.f90\
 	solid/solid_pmg.f90\
 	solid/solid.f90\
+	solid/solid_output.f90\
 	common/time_step_controller.f90\
 	simulation.f90\
 	math/ax_helm_fctry.f90\

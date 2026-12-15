@@ -46,10 +46,8 @@ module solid
   use gather_scatter, only : gs_t, GS_OP_ADD
   use coefs, only : coef_t
   use field, only : field_t
-  use field_list, only : field_list_t
   use checkpoint_payload, only : checkpoint_payload_t
   use file, only : file_t
-  use fld_file, only : fld_file_t
   use zero_dirichlet, only : zero_dirichlet_t
   use bc_list, only : bc_list_t
   use vector_bc_projector, only : segregated_vector_bc_projector_t
@@ -250,11 +248,6 @@ module solid
      !> Number of load increments of a static solve.
      integer :: load_steps = 1
 
-     !> Write the fields every this many steps (0 for never), and the
-     !! number of outputs written so far.
-     integer :: output_every = 0
-     integer :: output_count = 0
-
      !> Monitored points: for each one the owner rank and the linear index
      !! of the nearest node.
      integer :: n_monitor = 0
@@ -282,8 +275,6 @@ module solid
      procedure, pass(this) :: interface_impedance => &
           solid_interface_impedance
      procedure, pass(this) :: monitor_value => solid_monitor_value
-     procedure, pass(this) :: write_fields => solid_write_fields
-     procedure, pass(this) :: output => solid_output
      procedure, pass(this), private :: newton => solid_newton
      procedure, pass(this), private :: residual => solid_residual
      procedure, pass(this), private :: internal_force => solid_internal_force_bcknd
@@ -544,11 +535,6 @@ contains
     this%tangent%H => this%H
     this%tangent%H_d = this%H_d
     this%tangent%mat => this%mat
-
-    call json_get_or_default(params, 'output_every', this%output_every, 0)
-    if (this%output_every .lt. 0) then
-       call neko_error("solid: 'output_every' must not be negative")
-    end if
 
     ! Settings
     write(log_buf, '(A,A)') 'Material        : ', material
@@ -1895,54 +1881,6 @@ contains
        call this%rob_f(c)%copy_from(HOST_TO_DEVICE, c .eq. 3)
     end do
   end subroutine solid_set_interface_robin
-
-  !> Write the displacement to output number `counter` of an fld series.
-  !! @param fname File name, e.g. `solid.fld`.
-  !! @param counter Output number, from 0. Output 0 holds the mesh.
-  !! @param t Time.
-  subroutine solid_write_fields(this, fname, t, counter)
-    class(solid_t), intent(inout), target :: this
-    character(len=*), intent(in) :: fname
-    real(kind=rp), intent(in) :: t
-    integer, intent(in) :: counter
-    type(file_t) :: out_file
-    type(field_list_t) :: list
-
-    call this%dx%copy_from(DEVICE_TO_HOST, .false.)
-    call this%dy%copy_from(DEVICE_TO_HOST, .false.)
-    call this%dz%copy_from(DEVICE_TO_HOST, .true.)
-    call list%init(3)
-    call list%assign_to_field(1, this%dx)
-    call list%assign_to_field(2, this%dy)
-    call list%assign_to_field(3, this%dz)
-    call out_file%init(fname)
-    ! The displacement goes in the velocity slot, so that a viewer can
-    ! displace the reference mesh by it.
-    select type (ft => out_file%file_type)
-    type is (fld_file_t)
-       ft%skip_velocity = .false.
-    class default
-       call neko_error('The solid output must be an fld file')
-    end select
-    ! The fld writer increments its counter before it writes
-    call out_file%set_counter(counter - 1)
-    call out_file%write(list, t)
-    call out_file%free()
-    call list%free()
-  end subroutine solid_write_fields
-
-  !> Write the fields to solid.fld if step `tstep` is an output step
-  !! (`output_every`).
-  subroutine solid_output(this, t, tstep)
-    class(solid_t), intent(inout), target :: this
-    real(kind=rp), intent(in) :: t
-    integer, intent(in) :: tstep
-
-    if (this%output_every .eq. 0) return
-    if (mod(tstep, this%output_every) .ne. 0) return
-    call this%write_fields('solid.fld', t, this%output_count)
-    this%output_count = this%output_count + 1
-  end subroutine solid_output
 
   !> Destructor.
   subroutine solid_free(this)

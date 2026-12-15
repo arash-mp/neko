@@ -36,6 +36,7 @@ module case
   use fluid_scheme_base, only: fluid_scheme_base_t, fluid_scheme_factory
   use fluid_pnpn_fsi_flexible, only : fluid_pnpn_fsi_flex_t
   use solid, only : solid_t
+  use solid_output, only : solid_output_t
   use fluid_output, only : fluid_output_t
   use chkp_output, only : chkp_output_t
   use mesh_field, only : mesh_fld_t
@@ -83,6 +84,8 @@ module case
      !> Elastic solid on its own mesh (case.solid), coupled to the fluid by
      !! the fluid scheme pnpn_fsi_flexible.
      type(solid_t), allocatable :: solid
+     !> Output of the solid, scheduled like the fluid output.
+     type(solid_output_t) :: s_out
    contains
      procedure, private, pass(this) :: case_init_from_file
      procedure, private, pass(this) :: case_init_from_json
@@ -531,6 +534,35 @@ contains
     end if
 
     !
+    ! Solid output, with the keys of the fluid output in case.solid
+    !
+    if (allocated(this%solid)) then
+       call json_get_or_default(this%params, 'case.solid.output_filename', &
+            name, "solid")
+       call this%s_out%init(precision, this%solid, name, &
+            trim(this%output_directory))
+
+       call json_get(this%params, 'case.solid.output_control', string_val)
+
+       if (trim(string_val) .eq. 'never') then
+          call this%output_controller%add(this%s_out, 0.0_dp, 'never')
+       else if (trim(string_val) .eq. 'tsteps' .or. &
+            trim(string_val) .eq. 'nsamples') then
+          call json_get_or_lookup(this%params, 'case.solid.output_value', &
+               integer_val)
+          double_val = real(integer_val, kind=dp)
+          call this%output_controller%add(this%s_out, double_val, string_val)
+       else if (trim(string_val) .eq. 'simulationtime') then
+          call json_get_or_lookup(this%params, 'case.solid.output_value', &
+               double_val)
+          call this%output_controller%add(this%s_out, double_val, string_val)
+       else
+          call neko_error('Unknown output control type for the solid: ' // &
+               trim(string_val))
+       end if
+    end if
+
+    !
     ! Save checkpoints (if nothing specified, default to saving at end of sim)
     !
     call json_get(this%params, 'case.output_checkpoints', logical_val)
@@ -594,6 +626,7 @@ contains
     end if
 
     if (allocated(this%solid)) then
+       call this%s_out%free()
        call this%solid%free()
        deallocate(this%solid)
     end if
