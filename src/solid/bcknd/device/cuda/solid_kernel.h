@@ -364,17 +364,61 @@ __inline__ __device__ void solid_material_tangent(const int law,
 }
 
 /**
+ * Viscous first Piola-Kirchhoff stress of a velocity gradient Hv, added to
+ * P: eta J (L + L^T) F^{-T} with L = Hv F^{-1}, the Cauchy stress 2 eta D.
+ * The linear material uses F = I.
+ */
+template< typename T >
+__inline__ __device__ void solid_material_viscous(const int law,
+                                                  const T eta,
+                                                  const T * H,
+                                                  const T * Hv,
+                                                  T * P) {
+  if (law == SOLID_MATERIAL_LINEAR) {
+    for (int b = 0; b < 3; b++) {
+      for (int a = 0; a < 3; a++) {
+        P[a + 3*b] += eta * (Hv[a + 3*b] + Hv[b + 3*a]);
+      }
+    }
+  }
+  else {
+    T F[9];
+    T G[9];
+    T L[9];
+    T S[9];
+    const T s = eta * solid_deformation<T>(H, F, G);
+    solid_matmul<T>(Hv, G, L);
+    for (int b = 0; b < 3; b++) {
+      for (int a = 0; a < 3; a++) {
+        S[a + 3*b] = L[a + 3*b] + L[b + 3*a];
+      }
+    }
+    /* P += s S G^T */
+    for (int b = 0; b < 3; b++) {
+      for (int a = 0; a < 3; a++) {
+        P[a + 3*b] += s * (S[a] * G[b] + S[a + 3] * G[b + 3]
+                           + S[a + 6] * G[b + 6]);
+      }
+    }
+  }
+}
+
+/**
  * Weak divergence of the stress of a displacement field, one element per
  * block, all integrals over the reference configuration.
  *
- * TANGENT = false: internal force. The stress is P(G) with G the gradient
- * of (u, v, w), and G is stored in h.
- * TANGENT = true: tangent stiffness applied to (u, v, w). The stress is the
- * directional derivative of P at the gradient in h, in the direction G.
+ * MODE = 0: internal force. The stress is P(G) with G the gradient of
+ * (u, v, w), and G is stored in h.
+ * MODE = 1: tangent stiffness applied to (u, v, w). The stress is the
+ * directional derivative of P at the gradient in h, in the direction G,
+ * plus the viscous stress of G with the coefficient visc.
+ * MODE = 2: viscous force of the velocity (u, v, w), added to the result.
+ * The stress is the viscous stress of G at the gradient in h, with the
+ * viscosity visc.
  *
  * h holds the 3x3 gradient of every node, h[a + 3*b + 9*node].
  */
-template< typename T, const int LX, const bool TANGENT >
+template< typename T, const int LX, const int MODE >
 __global__ void __launch_bounds__(LX*LX,3)
   solid_stress_divergence_kernel(T * __restrict__ fu,
                                  T * __restrict__ fv,
@@ -400,7 +444,8 @@ __global__ void __launch_bounds__(LX*LX,3)
                                  const T mu,
                                  const T c1,
                                  const T c2,
-                                 const T kappa) {
+                                 const T kappa,
+                                 const T visc) {
 
   __shared__ T shdx[LX * LX];
 
@@ -532,13 +577,25 @@ __global__ void __launch_bounds__(LX*LX,3)
             wttmp * dtdz_local) * jacinv_local;
 
     T P[9];
-    if (TANGENT) {
+    if (MODE == 1) {
       T H[9];
 #pragma unroll
       for (int c = 0; c < 9; c++) {
         H[c] = h[c + 9*(ijk+ele)];
       }
       solid_material_tangent<T>(law, lambda, mu, c1, c2, kappa, H, G, P);
+      if (visc != 0.0) {
+        solid_material_viscous<T>(law, visc, H, G, P);
+      }
+    }
+    else if (MODE == 2) {
+      T H[9];
+#pragma unroll
+      for (int c = 0; c < 9; c++) {
+        H[c] = h[c + 9*(ijk+ele)];
+        P[c] = 0.0;
+      }
+      solid_material_viscous<T>(law, visc, H, G, P);
     }
     else {
 #pragma unroll
@@ -604,9 +661,16 @@ __global__ void __launch_bounds__(LX*LX,3)
   }
 #pragma unroll
   for (int k = 0; k < LX; ++k) {
-    fu[ij + k*LX*LX + ele] = ruw[k];
-    fv[ij + k*LX*LX + ele] = rvw[k];
-    fw[ij + k*LX*LX + ele] = rww[k];
+    if (MODE == 2) {
+      fu[ij + k*LX*LX + ele] += ruw[k];
+      fv[ij + k*LX*LX + ele] += rvw[k];
+      fw[ij + k*LX*LX + ele] += rww[k];
+    }
+    else {
+      fu[ij + k*LX*LX + ele] = ruw[k];
+      fv[ij + k*LX*LX + ele] = rvw[k];
+      fw[ij + k*LX*LX + ele] = rww[k];
+    }
   }
 }
 

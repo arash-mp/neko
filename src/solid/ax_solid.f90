@@ -60,6 +60,9 @@ module ax_solid
      type(solid_material_t), pointer :: mat => null()
      !> Coefficient of the mass term, 0 for a static problem.
      real(kind=rp) :: mass_coef = 0.0_rp
+     !> Coefficient of the viscous term: the viscosity times the velocity
+     !! change per displacement change, 0 for a static problem.
+     real(kind=rp) :: visc_coef = 0.0_rp
      !> Diagonal boundary term bdry_coef * bdry, element-local, if set. On
      !! a device the array must be mapped.
      real(kind=rp), pointer :: bdry(:, :, :, :) => null()
@@ -109,7 +112,7 @@ contains
        w_d = device_get_ptr(w)
 
        call device_solid_tangent_apply(au_d, av_d, aw_d, u_d, v_d, w_d, &
-            this%H_d, this%mat, coef)
+            this%H_d, this%mat, coef, this%visc_coef)
 
        c = this%mass_coef * this%mat%rho
        call device_addcol3s2(au_d, coef%B_d, u_d, c, n)
@@ -125,7 +128,8 @@ contains
        return
     end if
 
-    call solid_tangent_apply(au, av, aw, u, v, w, this%H, this%mat, coef)
+    call solid_tangent_apply(au, av, aw, u, v, w, this%H, this%mat, coef, &
+         this%visc_coef)
 
     c = this%mass_coef * this%mat%rho
     au = au + c * coef%B * u

@@ -45,6 +45,7 @@ module solid_operators_device
   private
 
   public :: device_solid_internal_force, device_solid_tangent_apply, &
+       device_solid_viscous_force, &
        device_solid_cheby_start, device_solid_cheby_step
 
 #ifdef HAVE_HIP
@@ -67,7 +68,8 @@ module solid_operators_device
      subroutine hip_solid_tangent_apply(fu_d, fv_d, fw_d, h_d, u_d, v_d, w_d, &
           dx_d, drdx_d, drdy_d, drdz_d, dsdx_d, dsdy_d, dsdz_d, &
           dtdx_d, dtdy_d, dtdz_d, jacinv_d, w3_d, law, lambda, mu, &
-          c1, c2, kappa, nelv, lx) bind(c, name = 'hip_solid_tangent_apply')
+          c1, c2, kappa, visc, mode, nelv, lx) &
+          bind(c, name = 'hip_solid_tangent_apply')
        use, intrinsic :: iso_c_binding, only : c_ptr, c_int
        import c_rp
        type(c_ptr), value :: fu_d, fv_d, fw_d, h_d, u_d, v_d, w_d
@@ -75,8 +77,8 @@ module solid_operators_device
        type(c_ptr), value :: dsdx_d, dsdy_d, dsdz_d
        type(c_ptr), value :: dtdx_d, dtdy_d, dtdz_d
        type(c_ptr), value :: jacinv_d, w3_d
-       integer(c_int) :: law, nelv, lx
-       real(c_rp) :: lambda, mu, c1, c2, kappa
+       integer(c_int) :: law, mode, nelv, lx
+       real(c_rp) :: lambda, mu, c1, c2, kappa, visc
      end subroutine hip_solid_tangent_apply
   end interface
   interface
@@ -125,7 +127,8 @@ module solid_operators_device
      subroutine cuda_solid_tangent_apply(fu_d, fv_d, fw_d, h_d, u_d, v_d, w_d, &
           dx_d, drdx_d, drdy_d, drdz_d, dsdx_d, dsdy_d, dsdz_d, &
           dtdx_d, dtdy_d, dtdz_d, jacinv_d, w3_d, law, lambda, mu, &
-          c1, c2, kappa, nelv, lx) bind(c, name = 'cuda_solid_tangent_apply')
+          c1, c2, kappa, visc, mode, nelv, lx) &
+          bind(c, name = 'cuda_solid_tangent_apply')
        use, intrinsic :: iso_c_binding, only : c_ptr, c_int
        import c_rp
        type(c_ptr), value :: fu_d, fv_d, fw_d, h_d, u_d, v_d, w_d
@@ -133,8 +136,8 @@ module solid_operators_device
        type(c_ptr), value :: dsdx_d, dsdy_d, dsdz_d
        type(c_ptr), value :: dtdx_d, dtdy_d, dtdz_d
        type(c_ptr), value :: jacinv_d, w3_d
-       integer(c_int) :: law, nelv, lx
-       real(c_rp) :: lambda, mu, c1, c2, kappa
+       integer(c_int) :: law, mode, nelv, lx
+       real(c_rp) :: lambda, mu, c1, c2, kappa, visc
      end subroutine cuda_solid_tangent_apply
   end interface
 
@@ -210,11 +213,46 @@ contains
   !! (3, 3, node).
   !! @param mat The material.
   !! @param coef Coefficients of the reference configuration.
+  !! @param eta Coefficient of the viscous term: the viscosity times the
+  !! velocity change per displacement change of the time scheme, 0 for
+  !! none.
   subroutine device_solid_tangent_apply(au_d, av_d, aw_d, u_d, v_d, w_d, &
-       h_d, mat, coef)
+       h_d, mat, coef, eta)
     type(c_ptr), intent(in) :: au_d, av_d, aw_d, u_d, v_d, w_d, h_d
     type(solid_material_t), intent(in) :: mat
     type(coef_t), intent(in) :: coef
+    real(kind=rp), intent(in) :: eta
+
+    call stress_divergence(au_d, av_d, aw_d, u_d, v_d, w_d, h_d, mat, &
+         coef, eta, 1)
+  end subroutine device_solid_tangent_apply
+
+  !> Add the viscous force of a velocity field, with the viscosity of the
+  !! material, see `solid_viscous_force`.
+  !! @param fx_d, fy_d, fz_d Element-local (unassembled) force, incremented.
+  !! @param u_d, v_d, w_d Velocity.
+  !! @param h_d Displacement gradient of the state, (3, 3, node).
+  !! @param mat The material.
+  !! @param coef Coefficients of the reference configuration.
+  subroutine device_solid_viscous_force(fx_d, fy_d, fz_d, u_d, v_d, w_d, &
+       h_d, mat, coef)
+    type(c_ptr), intent(in) :: fx_d, fy_d, fz_d, u_d, v_d, w_d, h_d
+    type(solid_material_t), intent(in) :: mat
+    type(coef_t), intent(in) :: coef
+
+    call stress_divergence(fx_d, fy_d, fz_d, u_d, v_d, w_d, h_d, mat, &
+         coef, mat%visc, 2)
+  end subroutine device_solid_viscous_force
+
+  !> Launch the tangent kernel (mode 1) or the viscous force kernel
+  !! (mode 2).
+  subroutine stress_divergence(au_d, av_d, aw_d, u_d, v_d, w_d, h_d, mat, &
+       coef, eta, mode)
+    type(c_ptr), intent(in) :: au_d, av_d, aw_d, u_d, v_d, w_d, h_d
+    type(solid_material_t), intent(in) :: mat
+    type(coef_t), intent(in) :: coef
+    real(kind=rp), intent(in) :: eta
+    integer, intent(in) :: mode
 
     if (coef%msh%nelv .eq. 0) return
 
@@ -224,18 +262,18 @@ contains
          coef%dsdx_d, coef%dsdy_d, coef%dsdz_d, &
          coef%dtdx_d, coef%dtdy_d, coef%dtdz_d, &
          coef%jacinv_d, coef%Xh%w3_d, mat%law, mat%lambda, mat%mu, &
-         mat%c1, mat%c2, mat%kappa, coef%msh%nelv, coef%Xh%lx)
+         mat%c1, mat%c2, mat%kappa, eta, mode, coef%msh%nelv, coef%Xh%lx)
 #elif HAVE_CUDA
     call cuda_solid_tangent_apply(au_d, av_d, aw_d, h_d, u_d, v_d, w_d, &
          coef%Xh%dx_d, coef%drdx_d, coef%drdy_d, coef%drdz_d, &
          coef%dsdx_d, coef%dsdy_d, coef%dsdz_d, &
          coef%dtdx_d, coef%dtdy_d, coef%dtdz_d, &
          coef%jacinv_d, coef%Xh%w3_d, mat%law, mat%lambda, mat%mu, &
-         mat%c1, mat%c2, mat%kappa, coef%msh%nelv, coef%Xh%lx)
+         mat%c1, mat%c2, mat%kappa, eta, mode, coef%msh%nelv, coef%Xh%lx)
 #else
     call neko_error('solid: the device backend must be CUDA or HIP')
 #endif
-  end subroutine device_solid_tangent_apply
+  end subroutine stress_divergence
 
   !> First step of a Chebyshev smoother on the three components at once,
   !! \f$ d = b D^{-1} r \f$ and \f$ z = z + d \f$.

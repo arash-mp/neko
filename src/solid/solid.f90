@@ -74,8 +74,9 @@ module solid
   use solid_material, only : solid_material_t, SOLID_MATERIAL_LINEAR, &
        SOLID_MATERIAL_STVK, SOLID_MATERIAL_NEO_HOOKEAN, &
        SOLID_MATERIAL_MOONEY_RIVLIN
-  use solid_operators, only : solid_internal_force
-  use solid_operators_device, only : device_solid_internal_force
+  use solid_operators, only : solid_internal_force, solid_viscous_force
+  use solid_operators_device, only : device_solid_internal_force, &
+       device_solid_viscous_force
   use ax_solid, only : ax_solid_t
   use solid_pmg, only : solid_pmg_t
   implicit none
@@ -365,6 +366,11 @@ contains
        this%mat%mu = E / (2.0_rp * (1.0_rp + nu))
        this%mat%lambda = E * nu / ((1.0_rp + nu) * (1.0_rp - 2.0_rp * nu))
     end if
+    call json_get_or_default(params, 'material.viscosity', this%mat%visc, &
+         0.0_rp)
+    if (this%mat%visc .lt. 0.0_rp) then
+       call neko_error("solid: 'material.viscosity' must not be negative")
+    end if
 
     material = trim(str)
 
@@ -549,6 +555,8 @@ contains
     call neko_log%message(log_buf)
     write(log_buf, '(A,ES13.6,A,ES13.6,A,ES13.6)') 'rho             : ', &
          this%mat%rho, '  lambda: ', this%mat%lambda, '  mu: ', this%mat%mu
+    call neko_log%message(log_buf)
+    write(log_buf, '(A,ES13.6)') 'viscosity       : ', this%mat%visc
     call neko_log%message(log_buf)
     if (this%mat%law .eq. SOLID_MATERIAL_MOONEY_RIVLIN) then
        write(log_buf, '(A,ES13.6,A,ES13.6,A,ES13.6)') 'c1              : ', &
@@ -979,8 +987,10 @@ contains
   end subroutine solid_proj_add
 
   !> Assembled residual of the trial state,
-  !! R = c_m rho B a + F_int(d) - load_factor * (F_dead + F_interface),
-  !! with zeros at the fixed nodes, in r. Updates the displacement gradient
+  !! R = c_m rho B a + F_int(d) + F_visc(d, v)
+  !! - load_factor * (F_dead + F_interface),
+  !! with zeros at the fixed nodes, in r. The viscous force is part of a
+  !! dynamic residual only. Updates the displacement gradient
   !! H. The loads are taken from fext.
   !! @param dynamic Include the inertia term.
   !! @param load_factor Scaling of the external loads.
@@ -992,6 +1002,16 @@ contains
 
     n = this%dm%size()
     call this%internal_force()
+    if (dynamic .and. this%mat%visc .gt. 0.0_rp) then
+       if (NEKO_BCKND_DEVICE .eq. 1) then
+          call device_solid_viscous_force(this%r(1)%x_d, this%r(2)%x_d, &
+               this%r(3)%x_d, this%vx%x_d, this%vy%x_d, this%vz%x_d, &
+               this%H_d, this%mat, this%coef)
+       else
+          call solid_viscous_force(this%r(1)%x, this%r(2)%x, this%r(3)%x, &
+               this%vx%x, this%vy%x, this%vz%x, this%H, this%mat, this%coef)
+       end if
+    end if
 
     if (dynamic .and. this%time_scheme .eq. SOLID_GENALPHA) then
        ! Generalized-alpha, divided by 1 - alpha_f:
@@ -1065,9 +1085,10 @@ contains
     call field_cmult(dy, 1.0_rp / dt, n)
   end subroutine solid_bdf_derivative
 
-  !> Build the preconditioner for a given mass coefficient. It is built
-  !! again whenever the coefficient changes, that is when the time step
-  !! changes.
+  !> Build the preconditioner for a given mass coefficient and the
+  !! viscous coefficient of the tangent. It is built again whenever the
+  !! mass coefficient changes, that is when the time step changes, and the
+  !! viscous coefficient changes only with it.
   !! @param c0 Coefficient of the mass term of the tangent.
   subroutine solid_pc_build(this, c0)
     class(solid_t), intent(inout), target :: this
@@ -1076,12 +1097,16 @@ contains
 
     this%pc_mass_coef = c0
     if (this%pc_coupled) then
-       call this%pmg%set_mass(c0)
+       call this%pmg%set_mass(c0, this%tangent%visc_coef)
        return
     end if
 
+    call cfill(this%coef%h1, this%mat%lambda + 2.0_rp * this%mat%mu + &
+         2.0_rp * this%tangent%visc_coef, this%dm%size())
     call cfill(this%coef%h2, c0 * this%mat%rho, this%dm%size())
     if (NEKO_BCKND_DEVICE .eq. 1) then
+       call device_memcpy(this%coef%h1, this%coef%h1_d, this%dm%size(), &
+            HOST_TO_DEVICE, .false.)
        call device_memcpy(this%coef%h2, this%coef%h2_d, this%dm%size(), &
             HOST_TO_DEVICE, .true.)
     end if
@@ -1164,7 +1189,7 @@ contains
     real(kind=rp), intent(in) :: dt
     logical, intent(in) :: dynamic
     real(kind=rp), intent(in) :: load_factor
-    real(kind=rp) :: rnorm, fnorm, c0, newton_tol, b(0:2), beta, gamma
+    real(kind=rp) :: rnorm, fnorm, c0, cv, newton_tol, b(0:2), beta, gamma
     real(kind=rp) :: rnorm_old, eta, eta_old, safeguard
     real(kind=rp) :: step, step_new, lo, hi, g, g_lo, g_hi, g_tol
     integer :: it, n, c, cg_iter, ls
@@ -1182,20 +1207,25 @@ contains
     call this%bc_projector%apply(this%r(1)%x, this%r(2)%x, this%r(3)%x, n)
     fnorm = this%norm(this%r)
 
+    ! Acceleration and velocity change per displacement change
     c0 = 0.0_rp
+    cv = 0.0_rp
     if (dynamic) then
        this%dt_trial = dt
        b = this%bdf_coeffs(dt)
        select case (this%time_scheme)
        case (SOLID_NEWMARK)
           c0 = 4.0_rp / dt**2
+          cv = 2.0_rp / dt
        case (SOLID_BDF2)
           c0 = (b(0) / dt)**2
+          cv = b(0) / dt
        case (SOLID_GENALPHA)
           ! Chung and Hulbert (1993), written with rho_infinity
           beta = 1.0_rp / (1.0_rp + this%rho_inf)**2
           gamma = (3.0_rp - this%rho_inf) / (2.0_rp * (1.0_rp + this%rho_inf))
           c0 = (2.0_rp - this%rho_inf) / (beta * dt**2)
+          cv = gamma / (beta * dt)
           if (this%robin) call neko_error('solid: the Robin interface ' // &
                'term is not available with generalized_alpha')
        end select
@@ -1203,6 +1233,11 @@ contains
 
     ! Tangent operator and its preconditioner
     this%tangent%mass_coef = c0
+    ! Viscous term: the part of its derivative that comes from the velocity
+    ! change, which is symmetric. The part from the change of the geometry
+    ! in the viscous stress is left out, it is smaller by the strain
+    ! increment of the time step.
+    this%tangent%visc_coef = this%mat%visc * cv
     ! Robin term: dv/dd = 2 / dt for the Newmark scheme, b0 / dt for BDF2
     nullify(this%tangent%bdry)
     if (dynamic .and. this%robin) then
@@ -1510,8 +1545,9 @@ contains
   !> Impedance of the solid surface, traction change per velocity change,
   !! at the nodes of the interface facets, in the field `imp`.
   !! @details The estimate is local: the diagonal of the operator of the
-  !! time step, \f$ (\lambda + 2 \mu) A + c_m \rho B \f$ with the mass
-  !! coefficient \f$ c_m \f$ of the last solve, over the surface weight of
+  !! time step, \f$ (\lambda + 2 \mu + 2 \eta c_v) A + c_m \rho B \f$
+  !! with the mass coefficient \f$ c_m \f$ and the viscous coefficient
+  !! \f$ \eta c_v \f$ of the last solve, over the surface weight of
   !! the node and the velocity change per displacement change of the time
   !! scheme. A diagonal entry is never below the true stiffness of the
   !! node with its neighbours free, so the estimate is on the stiff side.
@@ -1548,7 +1584,8 @@ contains
        area = this%coef%get_area(idx(1), idx(2), idx(3), idx(4), &
             this%bc_interface%facet(m))
        ! A node on two interface facets of one element takes the softer one
-       d = ((this%mat%lambda + 2.0_rp * this%mat%mu) * d + &
+       d = ((this%mat%lambda + 2.0_rp * this%mat%mu + &
+            2.0_rp * this%tangent%visc_coef) * d + &
             this%pc_mass_coef * this%mat%rho * &
             this%coef%B(idx(1), idx(2), idx(3), idx(4))) / (area * vpd)
        if (this%imp%x(k, 1, 1, 1) .gt. 0.0_rp) then

@@ -76,9 +76,12 @@ module solid_material
      real(kind=rp) :: c2 = 0.0_rp
      !> Mooney-Rivlin bulk modulus.
      real(kind=rp) :: kappa = 0.0_rp
+     !> Dynamic viscosity of the viscous stress, 0 for none.
+     real(kind=rp) :: visc = 0.0_rp
   end type solid_material_t
 
-  public :: solid_material_stress, solid_material_tangent
+  public :: solid_material_stress, solid_material_tangent, &
+       solid_material_viscous
 
 contains
 
@@ -216,6 +219,41 @@ contains
             dg * transpose(G) - gv * transpose(matmul(M, G))
     end select
   end subroutine solid_material_tangent
+
+  !> Viscous first Piola-Kirchhoff stress of a velocity gradient, added
+  !! to P.
+  !! @details The Cauchy stress is \f$ 2 \eta D \f$ with the rate of
+  !! deformation \f$ D = (L + L^T) / 2 \f$, \f$ L = \nabla_0 v \, F^{-1} \f$,
+  !! so \f$ P = \eta J (L + L^T) F^{-T} \f$. The linear material uses
+  !! F = I. The stress is linear in the velocity gradient, and symmetric
+  !! and positive semi-definite as an operator on it.
+  !! @param law One of the SOLID_MATERIAL_* constants.
+  !! @param eta Viscosity.
+  !! @param H Displacement gradient of the state.
+  !! @param Hv Velocity gradient, Hv(a, j) = d v_a / d X_j.
+  !! @param P First Piola-Kirchhoff stress, incremented.
+  pure subroutine solid_material_viscous(law, eta, H, Hv, P)
+    integer, intent(in) :: law
+    real(kind=rp), intent(in) :: eta
+    real(kind=rp), intent(in) :: H(3, 3)
+    real(kind=rp), intent(in) :: Hv(3, 3)
+    real(kind=rp), intent(inout) :: P(3, 3)
+    real(kind=rp) :: F(3, 3), G(3, 3), L(3, 3), J
+    integer :: i
+
+    if (law .eq. SOLID_MATERIAL_LINEAR) then
+       P = P + eta * (Hv + transpose(Hv))
+       return
+    end if
+
+    F = H
+    do i = 1, 3
+       F(i, i) = F(i, i) + 1.0_rp
+    end do
+    call inverse(G, J, F)
+    L = matmul(Hv, G)
+    P = P + eta * J * matmul(L + transpose(L), transpose(G))
+  end subroutine solid_material_viscous
 
   !> Inverse G and determinant J of a 3 x 3 matrix F.
   pure subroutine inverse(G, J, F)

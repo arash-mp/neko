@@ -60,7 +60,7 @@ extern "C" {
 
 #define CASE(LX)                                                  \
     case LX:                                                      \
-      solid_stress_divergence_kernel<real, LX, false>             \
+      solid_stress_divergence_kernel<real, LX, 0>             \
       <<<nblcks, nthrds, 0, stream>>>                             \
       ((real *) fu, (real *) fv, (real *) fw, (real *) h,        \
        (real *) u, (real *) v, (real *) w, (real *) dx,          \
@@ -68,7 +68,7 @@ extern "C" {
        (real *) dsdx, (real *) dsdy, (real *) dsdz,              \
        (real *) dtdx, (real *) dtdy, (real *) dtdz,              \
        (real *) jacinv, (real *) w3, *law, *lambda, *mu,   \
-       *c1, *c2, *kappa);                                   \
+       *c1, *c2, *kappa, (real) 0.0);                       \
       CUDA_CHECK(cudaGetLastError());                             \
       break
 
@@ -98,7 +98,9 @@ extern "C" {
   }
 
   /**
-   * Fortran wrapper for device CUDA solid tangent stiffness
+   * Fortran wrapper for device CUDA solid tangent stiffness (mode 1), with the
+   * viscous term of coefficient visc, or the viscous force of a velocity
+   * field added to the result (mode 2)
    */
   void cuda_solid_tangent_apply(void *fu, void *fv, void *fw, void *h,
                                  void *u, void *v, void *w, void *dx,
@@ -108,6 +110,7 @@ extern "C" {
                                  void *jacinv, void *w3,
                                  int *law, real *lambda, real *mu,
                                  real *c1, real *c2, real *kappa,
+                                 real *visc, int *mode,
                                  int *nelv, int *lx) {
 
     const dim3 nthrds((*lx), (*lx), 1);
@@ -116,7 +119,8 @@ extern "C" {
 
 #define CASE(LX)                                                  \
     case LX:                                                      \
-      solid_stress_divergence_kernel<real, LX, true>             \
+      if (*mode == 1) {                                           \
+      solid_stress_divergence_kernel<real, LX, 1>                 \
       <<<nblcks, nthrds, 0, stream>>>                             \
       ((real *) fu, (real *) fv, (real *) fw, (real *) h,        \
        (real *) u, (real *) v, (real *) w, (real *) dx,          \
@@ -124,7 +128,18 @@ extern "C" {
        (real *) dsdx, (real *) dsdy, (real *) dsdz,              \
        (real *) dtdx, (real *) dtdy, (real *) dtdz,              \
        (real *) jacinv, (real *) w3, *law, *lambda, *mu,   \
-       *c1, *c2, *kappa);                                   \
+       *c1, *c2, *kappa, *visc);                            \
+      } else {                                                    \
+      solid_stress_divergence_kernel<real, LX, 2>                 \
+      <<<nblcks, nthrds, 0, stream>>>                             \
+      ((real *) fu, (real *) fv, (real *) fw, (real *) h,        \
+       (real *) u, (real *) v, (real *) w, (real *) dx,          \
+       (real *) drdx, (real *) drdy, (real *) drdz,              \
+       (real *) dsdx, (real *) dsdy, (real *) dsdz,              \
+       (real *) dtdx, (real *) dtdy, (real *) dtdz,              \
+       (real *) jacinv, (real *) w3, *law, *lambda, *mu,   \
+       *c1, *c2, *kappa, *visc);                            \
+      }                                                           \
       CUDA_CHECK(cudaGetLastError());                             \
       break
 

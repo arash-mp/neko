@@ -112,9 +112,10 @@ module solid_pmg
      !> Correction, running residual, operator work field, Chebyshev
      !! direction and a second work field.
      type(field_t) :: z(3), r(3), w(3), d(3), t(3)
-     !> Diagonal of the linear elastic stiffness, inverse diagonal of the
-     !! tangent, assembled mass matrix and local mass matrix.
-     type(field_t) :: kdiag(3), dinv(3), bass, bloc
+     !> Diagonal of the linear elastic stiffness, diagonal of the viscous
+     !! term per unit coefficient (with a viscosity only), inverse diagonal
+     !! of the tangent, assembled mass matrix and local mass matrix.
+     type(field_t) :: kdiag(3), vdiag(3), dinv(3), bass, bloc
      !> Inverse multiplicity, the weight that counts every node once.
      type(field_t) :: mult
      !> Vector of the power iteration.
@@ -380,11 +381,22 @@ contains
          call lv%bass%copy_from(HOST_TO_DEVICE, .true.)
          call lv%gs%op(lv%bass, GS_OP_ADD)
 
-         call stiffness_diagonal(lv%kdiag, lv%coef, mat)
+         call stiffness_diagonal(lv%kdiag, lv%coef, mat%lambda, mat%mu)
          do c = 1, 3
             call lv%kdiag(c)%copy_from(HOST_TO_DEVICE, c .eq. 3)
             call lv%gs%op(lv%kdiag(c), GS_OP_ADD)
          end do
+         ! Diagonal of the viscous term per unit coefficient
+         if (mat%visc .gt. 0.0_rp) then
+            do c = 1, 3
+               call lv%vdiag(c)%init(lv%dm, 'solid_pmg_vdiag')
+            end do
+            call stiffness_diagonal(lv%vdiag, lv%coef, 0.0_rp, 1.0_rp)
+            do c = 1, 3
+               call lv%vdiag(c)%copy_from(HOST_TO_DEVICE, c .eq. 3)
+               call lv%gs%op(lv%vdiag(c), GS_OP_ADD)
+            end do
+         end if
        end associate
     end do
 
@@ -437,10 +449,10 @@ contains
   !! \f$ \int \mu |\nabla \phi_n|^2 + (\lambda + \mu) (\partial_a \phi_n)^2 \f$
   !! with GLL quadrature. The gradient of a nodal basis function is non-zero
   !! only on the three grid lines through its node. Runs on the host, once.
-  subroutine stiffness_diagonal(kdiag, coef, mat)
+  subroutine stiffness_diagonal(kdiag, coef, lambda, mu)
     type(field_t), intent(inout) :: kdiag(3)
     type(coef_t), intent(in) :: coef
-    type(solid_material_t), intent(in) :: mat
+    real(kind=rp), intent(in) :: lambda, mu
     real(kind=rp) :: g(3), s
     integer :: e, i, j, k, l, c, lx
 
@@ -506,23 +518,31 @@ contains
       g2 = g(1)**2 + g(2)**2 + g(3)**2
       do c = 1, 3
          kdiag(c)%x(i, j, k, e) = kdiag(c)%x(i, j, k, e) + &
-              s * (mat%mu * g2 + (mat%lambda + mat%mu) * g(c)**2)
+              s * (mu * g2 + (lambda + mu) * g(c)**2)
       end do
     end subroutine add_point
   end subroutine stiffness_diagonal
 
-  !> Set the coefficient of the mass term of the tangent.
+  !> Set the coefficients of the mass term and of the viscous term of the
+  !! tangent.
   !! @param c0 Coefficient of the mass term.
-  subroutine solid_pmg_set_mass(this, c0)
+  !! @param visc_coef Coefficient of the viscous term.
+  subroutine solid_pmg_set_mass(this, c0, visc_coef)
     class(solid_pmg_t), intent(inout), target :: this
-    real(kind=rp), intent(in) :: c0
+    real(kind=rp), intent(in) :: c0, visc_coef
     integer :: l, c
 
     do l = 0, this%nlvls - 1
        associate (lv => this%lvl(l))
-         if (l .gt. 0) lv%tangent%mass_coef = c0
+         if (l .gt. 0) then
+            lv%tangent%mass_coef = c0
+            lv%tangent%visc_coef = visc_coef
+         end if
          do c = 1, 3
             call field_copy(lv%dinv(c), lv%kdiag(c), lv%n)
+            if (this%mat%visc .gt. 0.0_rp) then
+               call field_add2s2(lv%dinv(c), lv%vdiag(c), visc_coef, lv%n)
+            end if
             call field_add2s2(lv%dinv(c), lv%bass, c0 * this%mat%rho, lv%n)
             call field_invcol1(lv%dinv(c), lv%n)
          end do
@@ -1254,6 +1274,7 @@ contains
                call lv%d(c)%free()
                call lv%t(c)%free()
                call lv%kdiag(c)%free()
+               call lv%vdiag(c)%free()
                call lv%dinv(c)%free()
                call lv%ev(c)%free()
             end do

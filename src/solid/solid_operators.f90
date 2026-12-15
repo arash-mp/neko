@@ -38,14 +38,15 @@ module solid_operators
   use num_types, only : rp
   use coefs, only : coef_t
   use solid_material, only : solid_material_t, solid_material_stress, &
-       solid_material_tangent, SOLID_MATERIAL_LINEAR, SOLID_MATERIAL_STVK, &
+       solid_material_tangent, solid_material_viscous, &
+       SOLID_MATERIAL_LINEAR, SOLID_MATERIAL_STVK, &
        SOLID_MATERIAL_NEO_HOOKEAN, SOLID_MATERIAL_MOONEY_RIVLIN
   use utils, only : neko_error
   implicit none
   private
 
-  public :: solid_internal_force, solid_tangent_apply, solid_cheby_start, &
-       solid_cheby_step
+  public :: solid_internal_force, solid_tangent_apply, &
+       solid_viscous_force, solid_cheby_start, solid_cheby_step
 
 contains
 
@@ -99,9 +100,13 @@ contains
   !! @param H Displacement gradient of the linearisation state.
   !! @param mat The material.
   !! @param coef Coefficients of the reference configuration.
-  subroutine solid_tangent_apply(au, av, aw, u, v, w, H, mat, coef)
+  !! @param eta Coefficient of the viscous term: the viscosity times the
+  !! velocity change per displacement change of the time scheme, 0 for
+  !! none.
+  subroutine solid_tangent_apply(au, av, aw, u, v, w, H, mat, coef, eta)
     type(coef_t), intent(in) :: coef
     type(solid_material_t), intent(in) :: mat
+    real(kind=rp), intent(in) :: eta
     real(kind=rp), intent(inout), dimension(coef%Xh%lx, coef%Xh%lx, &
          coef%Xh%lx, coef%msh%nelv) :: au, av, aw
     real(kind=rp), intent(in), dimension(coef%Xh%lx, coef%Xh%lx, &
@@ -151,6 +156,15 @@ contains
                coef%dtdz(:, :, :, e), coef%jacinv(:, :, :, e), &
                coef%Xh%w3, lx**3)
        end select
+       if (eta .ne. 0.0_rp) then
+          call element_viscous_add(t, g, H(:, :, :, :, :, e), mat%law, eta, &
+               coef%drdx(:, :, :, e), coef%drdy(:, :, :, e), &
+               coef%drdz(:, :, :, e), coef%dsdx(:, :, :, e), &
+               coef%dsdy(:, :, :, e), coef%dsdz(:, :, :, e), &
+               coef%dtdx(:, :, :, e), coef%dtdy(:, :, :, e), &
+               coef%dtdz(:, :, :, e), coef%jacinv(:, :, :, e), &
+               coef%Xh%w3, lx**3)
+       end if
        call element_derivatives_transpose(au(:, :, :, e), &
             t(:, :, :, :, 1), Dt, lx)
        call element_derivatives_transpose(av(:, :, :, e), &
@@ -159,6 +173,56 @@ contains
             t(:, :, :, :, 3), Dt, lx)
     end do
   end subroutine solid_tangent_apply
+
+  !> Add the viscous force of a velocity field,
+  !! \f$ \int_{\Omega_0} P_v(H, \nabla_0 v) : \nabla_0 \phi \f$ with the
+  !! stress of `solid_material_viscous` and the viscosity of the material.
+  !! @param fx, fy, fz Element-local (unassembled) force, incremented.
+  !! @param u, v, w Velocity.
+  !! @param H Displacement gradient of the state.
+  !! @param mat The material.
+  !! @param coef Coefficients of the reference configuration.
+  subroutine solid_viscous_force(fx, fy, fz, u, v, w, H, mat, coef)
+    type(coef_t), intent(in) :: coef
+    type(solid_material_t), intent(in) :: mat
+    real(kind=rp), intent(inout), dimension(coef%Xh%lx, coef%Xh%lx, &
+         coef%Xh%lx, coef%msh%nelv) :: fx, fy, fz
+    real(kind=rp), intent(in), dimension(coef%Xh%lx, coef%Xh%lx, &
+         coef%Xh%lx, coef%msh%nelv) :: u, v, w
+    real(kind=rp), intent(in) :: H(3, 3, coef%Xh%lx, coef%Xh%lx, &
+         coef%Xh%lx, coef%msh%nelv)
+    real(kind=rp), dimension(coef%Xh%lx, coef%Xh%lx, coef%Xh%lx, 3, 3) :: &
+         g, t
+    real(kind=rp), dimension(coef%Xh%lx, coef%Xh%lx, coef%Xh%lx) :: f
+    real(kind=rp) :: Dt(coef%Xh%lx, coef%Xh%lx)
+    integer :: e, lx
+
+    lx = coef%Xh%lx
+    Dt = transpose(coef%Xh%dx)
+
+    do e = 1, coef%msh%nelv
+       call element_derivatives(g(:, :, :, :, 1), u(:, :, :, e), &
+            coef%Xh%dx, lx)
+       call element_derivatives(g(:, :, :, :, 2), v(:, :, :, e), &
+            coef%Xh%dx, lx)
+       call element_derivatives(g(:, :, :, :, 3), w(:, :, :, e), &
+            coef%Xh%dx, lx)
+       t = 0.0_rp
+       call element_viscous_add(t, g, H(:, :, :, :, :, e), mat%law, mat%visc, &
+            coef%drdx(:, :, :, e), coef%drdy(:, :, :, e), &
+            coef%drdz(:, :, :, e), coef%dsdx(:, :, :, e), &
+            coef%dsdy(:, :, :, e), coef%dsdz(:, :, :, e), &
+            coef%dtdx(:, :, :, e), coef%dtdy(:, :, :, e), &
+            coef%dtdz(:, :, :, e), coef%jacinv(:, :, :, e), &
+            coef%Xh%w3, lx**3)
+       call element_derivatives_transpose(f, t(:, :, :, :, 1), Dt, lx)
+       fx(:, :, :, e) = fx(:, :, :, e) + f
+       call element_derivatives_transpose(f, t(:, :, :, :, 2), Dt, lx)
+       fy(:, :, :, e) = fy(:, :, :, e) + f
+       call element_derivatives_transpose(f, t(:, :, :, :, 3), Dt, lx)
+       fz(:, :, :, e) = fz(:, :, :, e) + f
+    end do
+  end subroutine solid_viscous_force
 
   !> Derivatives of a scalar along the reference directions in one
   !! element, g(:, :, :, m) = d u / d r_m.
@@ -443,6 +507,46 @@ contains
        end do
     end do
   end subroutine element_tangent_material
+
+  !> Add the viscous stress of `solid_material_viscous` at the n nodes of
+  !! one element to the fluxes t, see `element_tangent_stvk` for the
+  !! arguments. g holds the reference derivatives of the velocity, or of
+  !! the displacement increment with eta the viscosity times the velocity
+  !! change per displacement change.
+  pure subroutine element_viscous_add(t, g, H, law, eta, rx, ry, rz, &
+       sx, sy, sz, tx, ty, tz, jacinv, w3, n)
+    integer, intent(in) :: n
+    real(kind=rp), intent(inout) :: t(n, 3, 3)
+    real(kind=rp), intent(in) :: g(n, 3, 3)
+    real(kind=rp), intent(in) :: H(3, 3, n)
+    integer, intent(in) :: law
+    real(kind=rp), intent(in) :: eta
+    real(kind=rp), intent(in), dimension(n) :: rx, ry, rz, sx, sy, sz, &
+         tx, ty, tz, jacinv, w3
+    real(kind=rp) :: d(3, 3), p(3, 3)
+    integer :: q, a
+
+    do q = 1, n
+       do a = 1, 3
+          d(a, 1) = (g(q, 1, a) * rx(q) + g(q, 2, a) * sx(q) + &
+               g(q, 3, a) * tx(q)) * jacinv(q)
+          d(a, 2) = (g(q, 1, a) * ry(q) + g(q, 2, a) * sy(q) + &
+               g(q, 3, a) * ty(q)) * jacinv(q)
+          d(a, 3) = (g(q, 1, a) * rz(q) + g(q, 2, a) * sz(q) + &
+               g(q, 3, a) * tz(q)) * jacinv(q)
+       end do
+       p = 0.0_rp
+       call solid_material_viscous(law, eta, H(:, :, q), d, p)
+       do a = 1, 3
+          t(q, 1, a) = t(q, 1, a) + w3(q) * (p(a, 1) * rx(q) + &
+               p(a, 2) * ry(q) + p(a, 3) * rz(q))
+          t(q, 2, a) = t(q, 2, a) + w3(q) * (p(a, 1) * sx(q) + &
+               p(a, 2) * sy(q) + p(a, 3) * sz(q))
+          t(q, 3, a) = t(q, 3, a) + w3(q) * (p(a, 1) * tx(q) + &
+               p(a, 2) * ty(q) + p(a, 3) * tz(q))
+       end do
+    end do
+  end subroutine element_viscous_add
 
   !> Smallest determinant of the deformation gradient F = I + H at the n
   !! nodes of one element.
