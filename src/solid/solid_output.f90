@@ -43,11 +43,16 @@ module solid_output
   implicit none
   private
 
-  !> Solid output: the displacement, as an fld series on the reference
-  !! mesh of the solid. Scheduled by the output controller of the case,
-  !! like the fluid output.
+  !> Solid output: the velocity and the displacement, as an fld series on
+  !! the reference mesh of the solid. Scheduled by the output controller of
+  !! the case, like the fluid output.
+  !! @details The velocity is the one handed to the fluid at the interface
+  !! (`vfx`, `vfy`, `vfz` of the solid). It is the velocity of the time
+  !! scheme of the solid for Newmark and BDF2, and the BDF2 derivative of
+  !! the displacement for generalized-alpha.
   type, public, extends(output_t) :: solid_output_t
-     type(field_list_t) :: displacement
+     !> vfx, vfy, vfz, dx, dy, dz
+     type(field_list_t) :: fields
    contains
      procedure, pass(this) :: init => solid_output_init
      procedure, pass(this) :: sample => solid_output_sample
@@ -72,10 +77,13 @@ contains
     fname = trim(path) // trim(name) // '.fld'
     call this%init_base(fname, precision)
 
-    call this%displacement%init(3)
-    call this%displacement%assign_to_field(1, solid%dx)
-    call this%displacement%assign_to_field(2, solid%dy)
-    call this%displacement%assign_to_field(3, solid%dz)
+    call this%fields%init(6)
+    call this%fields%assign_to_field(1, solid%vfx)
+    call this%fields%assign_to_field(2, solid%vfy)
+    call this%fields%assign_to_field(3, solid%vfz)
+    call this%fields%assign_to_field(4, solid%dx)
+    call this%fields%assign_to_field(5, solid%dy)
+    call this%fields%assign_to_field(6, solid%dz)
   end subroutine solid_output_init
 
   !> Destructor.
@@ -83,24 +91,26 @@ contains
     class(solid_output_t), intent(inout) :: this
 
     call this%free_base()
-    call this%displacement%free()
+    call this%fields%free()
   end subroutine solid_output_free
 
-  !> Write the displacement at time @a t.
+  !> Write the velocity and the displacement at time @a t.
   subroutine solid_output_sample(this, t)
     class(solid_output_t), intent(inout) :: this
     real(kind=dp), intent(in) :: t
 
     if (NEKO_BCKND_DEVICE .eq. 1) then
-       call this%displacement%copy_from(DEVICE_TO_HOST, .true.)
+       call this%fields%copy_from(DEVICE_TO_HOST, .true.)
     end if
 
     select type (ft => this%file_%file_type)
     type is (fld_file_t)
-       ! The displacement goes in the velocity slot, so that a viewer can
-       ! displace the reference mesh by it.
+       ! The velocity handed to the fluid goes in the velocity slot and
+       ! the displacement components in the scalars s1, s2, s3.
+       ft%skip_pressure = .true.
        ft%skip_velocity = .false.
-       call ft%write(this%displacement, t)
+       ft%skip_temperature = .true.
+       call ft%write(this%fields, t)
     class default
        call neko_error('The solid output must be an fld file')
     end select
