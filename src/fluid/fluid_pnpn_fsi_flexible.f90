@@ -728,7 +728,10 @@ contains
        call neko_error("pnpn_fsi_flexible: fsi.volume_constraint is for " // &
             "a fluid without a pressure boundary condition (outflow)")
     end if
-    if (.not. this%volume_constraint .and. .not. this%prs_dirichlet) then
+    ! An incompressible solid cannot change its volume, so the constraint
+    ! is not needed for it
+    if (.not. this%volume_constraint .and. .not. this%prs_dirichlet .and. &
+         .not. this%solid%mat%incompressible) then
        call neko_log%warning("pnpn_fsi_flexible: the fluid has no " // &
             "pressure boundary condition (outflow). Its volume is only " // &
             "kept with fsi.volume_constraint set to true.")
@@ -1821,7 +1824,7 @@ contains
     class(fluid_pnpn_fsi_flex_t), target, intent(inout) :: this
     type(time_state_t), intent(in) :: time
     type(time_step_controller_t), intent(in) :: dt_controller
-    real(kind=rp) :: rnorm, res_target
+    real(kind=rp) :: rnorm, res_target, jr(2)
     real(kind=rp), allocatable :: d(:, :)
     real(kind=rp) :: tau(3), lag
     integer :: j, m, nstall
@@ -2026,7 +2029,8 @@ contains
           res_target = this%tol * this%interface_rms(this%vs - this%r)
        end if
        write(log_buf, '(A12,A3,A7,1x,A7,1x,A15,1x,A15,1x,A15)') &
-            'Solid       ', ' | ', 'Newton:', 'CG:', &
+            'Solid       ', ' | ', 'Newton:', &
+            merge('MINRES:', '    CG:', this%solid%mat%incompressible), &
             'Start res.:', 'Final res.:', 'Tolerance:'
        call neko_log%message(log_buf)
        write(log_buf, '(A12,A3,I7,1x,I7,1x,E15.9,1x,E15.9,1x,E15.9)') &
@@ -2034,6 +2038,15 @@ contains
             this%solid%last_ksp_iter, this%solid%last_res_start, &
             this%solid%last_res_final, this%solid%last_tol
        call neko_log%message(log_buf)
+       if (this%solid%mat%incompressible) then
+          ! Root mean square volume change left by the weak constraint
+          write(log_buf, '(A12,A3,A15,3x,A15)') &
+               'Solid volume', ' | ', 'rms(J-1):', 'Tolerance:'
+          call neko_log%message(log_buf)
+          write(log_buf, '(A12,A3,E15.9,3x,E15.9)') &
+               step_str, ' | ', this%solid%last_vol_res, this%solid%vol_tol
+          call neko_log%message(log_buf)
+       end if
        write(log_buf, '(A12,A3,A15,3x,A15,3x,A21)') &
             'Interface   ', ' | ', 'Residual:', 'Target:', &
             'Columns used/stored:'
@@ -2173,6 +2186,13 @@ contains
     write(log_buf, '(A,E21.14,A,E15.7)') 'Fluid volume   :   ', &
          this%c_Xh%volume, '   p0 ', this%p0
     call neko_log%message(log_buf)
+    if (this%solid%mat%incompressible) then
+       ! The constraint holds J = 1 weakly, this is J at the nodes
+       jr = this%solid%volume_ratio_range()
+       write(log_buf, '(A,2(A,F11.8))') 'Solid J        :   ', 'min ', &
+            jr(1), '   max ', jr(2)
+       call neko_log%message(log_buf)
+    end if
     write(log_buf, '(A,4(A,F7.2))') 'Time (s)       :   ', 'mesh', t_mesh, &
          '   fluid', t_fluid, '   solid', t_solid, '   total', &
          MPI_Wtime() - t0

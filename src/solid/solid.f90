@@ -295,6 +295,7 @@ module solid
           solid_interface_impedance
      procedure, pass(this) :: monitor_value => solid_monitor_value
      procedure, pass(this) :: output_pressure => solid_output_pressure
+     procedure, pass(this) :: volume_ratio_range => solid_volume_ratio_range
      procedure, pass(this), private :: newton => solid_newton
      procedure, pass(this), private :: residual => solid_residual
      procedure, pass(this), private :: internal_force => solid_internal_force_bcknd
@@ -1950,9 +1951,10 @@ contains
     do i = 1, this%load_steps
        call this%newton(0.0_rp, .false., &
             real(i, kind=rp) / real(this%load_steps, kind=rp))
-       write(log_buf, '(A,I0,A,I0,A,I0,A,I0)') 'Solid static load step ', &
+       write(log_buf, '(A,I0,A,I0,A,I0,A,1x,I0)') 'Solid static load step ', &
             i, '/', this%load_steps, ': Newton ', this%last_newton_iter, &
-            ', CG ', this%last_ksp_iter
+            trim(merge(', MINRES', ', CG    ', this%mat%incompressible)), &
+            this%last_ksp_iter
        call neko_log%message(log_buf)
     end do
   end subroutine solid_solve_static
@@ -2151,6 +2153,33 @@ contains
        end do
     end do
   end subroutine solid_output_pressure
+
+  !> Smallest and largest volume ratio \f$ J = \det F \f$ of the trial
+  !! state at the nodes.
+  !! @note Reads the displacement gradient on the host.
+  function solid_volume_ratio_range(this) result(jr)
+    class(solid_t), intent(in) :: this
+    real(kind=rp) :: jr(2), F(3, 3), det
+    integer :: i, ierr
+
+    jr = [huge(1.0_rp), -huge(1.0_rp)]
+    do i = 1, this%dm%size()
+       F = reshape(this%H_flat(9 * (i - 1) + 1:9 * i), [3, 3])
+       F(1, 1) = F(1, 1) + 1.0_rp
+       F(2, 2) = F(2, 2) + 1.0_rp
+       F(3, 3) = F(3, 3) + 1.0_rp
+       det = F(1, 1) * (F(2, 2) * F(3, 3) - F(2, 3) * F(3, 2)) &
+            - F(1, 2) * (F(2, 1) * F(3, 3) - F(2, 3) * F(3, 1)) &
+            + F(1, 3) * (F(2, 1) * F(3, 2) - F(2, 2) * F(3, 1))
+       jr(1) = min(jr(1), det)
+       jr(2) = max(jr(2), det)
+    end do
+    ! One global minimum for both
+    jr(2) = -jr(2)
+    call MPI_Allreduce(MPI_IN_PLACE, jr, 2, MPI_REAL_PRECISION, MPI_MIN, &
+         NEKO_COMM, ierr)
+    jr(2) = -jr(2)
+  end function solid_volume_ratio_range
 
   !> Set the interface load from the Cauchy stress of the fluid.
   !! @details The load on the solid is \f$ \sigma_f \, n \, da \f$ with n
