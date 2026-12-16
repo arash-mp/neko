@@ -46,6 +46,13 @@
 !!   \lambda / 2 \, (\ln J)^2 \f$,
 !! - Mooney-Rivlin: \f$ c_1 (J^{-2/3} I_1 - 3) + c_2 (J^{-4/3} I_2 - 3) +
 !!   \kappa / 2 \, (J - 1)^2 \f$.
+!!
+!! An incompressible material (Poisson ratio 0.5) has the pressure p as a
+!! second unknown and the constraint \f$ J = 1 \f$ in place of the
+!! volumetric term: the energy of its law with \f$ \lambda = 0 \f$ plus
+!! \f$ -p (J - 1) \f$.
+!! For the Neo-Hookean law the Cauchy stress is then
+!! \f$ \mu (B - I) - p I \f$ with \f$ B = F F^T \f$.
 module solid_material
   use num_types, only : rp
   implicit none
@@ -78,10 +85,14 @@ module solid_material
      real(kind=rp) :: kappa = 0.0_rp
      !> Dynamic viscosity of the viscous stress, 0 for none.
      real(kind=rp) :: visc = 0.0_rp
+     !> Incompressible, selected by a Poisson ratio of exactly 0.5: the
+     !! pressure is an unknown and J = 1 a constraint. lambda is zero then.
+     logical :: incompressible = .false.
   end type solid_material_t
 
   public :: solid_material_stress, solid_material_tangent, &
-       solid_material_viscous
+       solid_material_viscous, solid_material_pressure, &
+       solid_material_pressure_tangent, solid_material_mean_pressure
 
 contains
 
@@ -254,6 +265,89 @@ contains
     L = matmul(Hv, G)
     P = P + eta * J * matmul(L + transpose(L), transpose(G))
   end subroutine solid_material_viscous
+
+  !> Pressure part of an incompressible material: the stress
+  !! \f$ -p J F^{-T} \f$ added to P, and the volume change
+  !! \f$ J - 1 \f$.
+  !! @param H Displacement gradient.
+  !! @param pr Pressure.
+  !! @param P First Piola-Kirchhoff stress, incremented.
+  !! @param c Volume change J - 1.
+  pure subroutine solid_material_pressure(H, pr, P, c)
+    real(kind=rp), intent(in) :: H(3, 3)
+    real(kind=rp), intent(in) :: pr
+    real(kind=rp), intent(inout) :: P(3, 3)
+    real(kind=rp), intent(out) :: c
+    real(kind=rp) :: F(3, 3), G(3, 3), J
+    integer :: i
+
+    F = H
+    do i = 1, 3
+       F(i, i) = F(i, i) + 1.0_rp
+    end do
+    call inverse(G, J, F)
+    P = P - pr * J * transpose(G)
+    c = J - 1.0_rp
+  end subroutine solid_material_pressure
+
+  !> Increment of the pressure part of an incompressible material for an
+  !! increment of the displacement gradient and of the pressure.
+  !! @details With \f$ G = F^{-1} \f$, \f$ M = G \, dH \f$ and
+  !! \f$ \theta = \mathrm{tr}\, M \f$: \f$ d(J G^T) = J (\theta G^T -
+  !! (M G)^T) \f$ and \f$ dJ = J \theta \f$.
+  !! @param H Displacement gradient of the linearisation state.
+  !! @param pr Pressure of the linearisation state.
+  !! @param dH Gradient of the displacement increment.
+  !! @param dpr Pressure increment.
+  !! @param dP Increment of the first Piola-Kirchhoff stress, incremented.
+  !! @param dc Increment of the volume change.
+  pure subroutine solid_material_pressure_tangent(H, pr, dH, dpr, dP, dc)
+    real(kind=rp), intent(in) :: H(3, 3)
+    real(kind=rp), intent(in) :: pr
+    real(kind=rp), intent(in) :: dH(3, 3)
+    real(kind=rp), intent(in) :: dpr
+    real(kind=rp), intent(inout) :: dP(3, 3)
+    real(kind=rp), intent(out) :: dc
+    real(kind=rp) :: F(3, 3), G(3, 3), M(3, 3), J, th
+    integer :: i
+
+    F = H
+    do i = 1, 3
+       F(i, i) = F(i, i) + 1.0_rp
+    end do
+    call inverse(G, J, F)
+    M = matmul(G, dH)
+    th = M(1, 1) + M(2, 2) + M(3, 3)
+    dP = dP - (dpr + pr * th) * J * transpose(G) + &
+         pr * J * transpose(matmul(M, G))
+    dc = J * th
+  end subroutine solid_material_pressure_tangent
+
+  !> Mean pressure of an incompressible material.
+  !! @details \f$ -\mathrm{tr}\, \sigma / 3 \f$ of the Cauchy stress
+  !! \f$ \sigma = P F^T / J \f$, with P the stress of the law and of the
+  !! pressure, so \f$ -(P : F) / (3 J) \f$. For the Neo-Hookean law this
+  !! is \f$ p - \mu (\mathrm{tr}\, B - 3) / (3 J) \f$. The viscous stress
+  !! is not part of it: its trace is zero for an incompressible motion.
+  !! @param mat The material.
+  !! @param H Displacement gradient.
+  !! @param pr Pressure.
+  pure function solid_material_mean_pressure(mat, H, pr) result(pm)
+    type(solid_material_t), intent(in) :: mat
+    real(kind=rp), intent(in) :: H(3, 3)
+    real(kind=rp), intent(in) :: pr
+    real(kind=rp) :: pm
+    real(kind=rp) :: P(3, 3), F(3, 3), c
+    integer :: i
+
+    call solid_material_stress(mat, H, P)
+    call solid_material_pressure(H, pr, P, c)
+    F = H
+    do i = 1, 3
+       F(i, i) = F(i, i) + 1.0_rp
+    end do
+    pm = -sum(P * F) / (3.0_rp * (c + 1.0_rp))
+  end function solid_material_mean_pressure
 
   !> Inverse G and determinant J of a 3 x 3 matrix F.
   pure subroutine inverse(G, J, F)

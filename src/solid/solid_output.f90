@@ -50,9 +50,18 @@ module solid_output
   !! (`vfx`, `vfy`, `vfz` of the solid). It is the velocity of the time
   !! scheme of the solid for Newmark and BDF2, and the BDF2 derivative of
   !! the displacement for generalized-alpha.
+  !! An incompressible solid also writes its pressure: the mean pressure,
+  !! \f$ -\mathrm{tr}\, \sigma / 3 \f$ of the Cauchy stress, as the
+  !! pressure of the file, and the pressure unknown p of the solver as a
+  !! fourth scalar. With the Neo-Hookean law
+  !! \f$ \sigma = \mu (B - I) / J - p I \f$, so the two differ by
+  !! \f$ \mu (\mathrm{tr}\, B - 3) / (3 J) \f$.
   type, public, extends(output_t) :: solid_output_t
-     !> vfx, vfy, vfz, dx, dy, dz
+     !> vfx, vfy, vfz, dx, dy, dz, and for an incompressible solid the
+     !! mean pressure in front and the pressure unknown at the end
      type(field_list_t) :: fields
+     !> The solid, which forms the pressure fields of a sample.
+     type(solid_t), pointer :: solid => null()
    contains
      procedure, pass(this) :: init => solid_output_init
      procedure, pass(this) :: sample => solid_output_sample
@@ -69,21 +78,30 @@ contains
   subroutine solid_output_init(this, precision, solid, name, path)
     class(solid_output_t), intent(inout) :: this
     integer, intent(in) :: precision
-    type(solid_t), intent(in), target :: solid
+    type(solid_t), intent(inout), target :: solid
     character(len=*), intent(in) :: name
     character(len=*), intent(in) :: path
     character(len=1024) :: fname
+    integer :: i0
 
     fname = trim(path) // trim(name) // '.fld'
     call this%init_base(fname, precision)
 
-    call this%fields%init(6)
-    call this%fields%assign_to_field(1, solid%vfx)
-    call this%fields%assign_to_field(2, solid%vfy)
-    call this%fields%assign_to_field(3, solid%vfz)
-    call this%fields%assign_to_field(4, solid%dx)
-    call this%fields%assign_to_field(5, solid%dy)
-    call this%fields%assign_to_field(6, solid%dz)
+    this%solid => solid
+    ! i0: number of fields in front of the velocity
+    i0 = 0
+    if (solid%mat%incompressible) i0 = 1
+    call this%fields%init(6 + 2 * i0)
+    call this%fields%assign_to_field(i0 + 1, solid%vfx)
+    call this%fields%assign_to_field(i0 + 2, solid%vfy)
+    call this%fields%assign_to_field(i0 + 3, solid%vfz)
+    call this%fields%assign_to_field(i0 + 4, solid%dx)
+    call this%fields%assign_to_field(i0 + 5, solid%dy)
+    call this%fields%assign_to_field(i0 + 6, solid%dz)
+    if (solid%mat%incompressible) then
+       call this%fields%assign_to_field(1, solid%p_mean)
+       call this%fields%assign_to_field(8, solid%p_nodes)
+    end if
   end subroutine solid_output_init
 
   !> Destructor.
@@ -92,13 +110,16 @@ contains
 
     call this%free_base()
     call this%fields%free()
+    nullify(this%solid)
   end subroutine solid_output_free
 
-  !> Write the velocity and the displacement at time @a t.
+  !> Write the velocity and the displacement at time @a t, and the
+  !! pressure of an incompressible solid.
   subroutine solid_output_sample(this, t)
     class(solid_output_t), intent(inout) :: this
     real(kind=dp), intent(in) :: t
 
+    if (this%solid%mat%incompressible) call this%solid%output_pressure()
     if (NEKO_BCKND_DEVICE .eq. 1) then
        call this%fields%copy_from(DEVICE_TO_HOST, .true.)
     end if
@@ -106,8 +127,10 @@ contains
     select type (ft => this%file_%file_type)
     type is (fld_file_t)
        ! The velocity handed to the fluid goes in the velocity slot and
-       ! the displacement components in the scalars s1, s2, s3.
-       ft%skip_pressure = .true.
+       ! the displacement components in the scalars s1, s2, s3. The mean
+       ! pressure of an incompressible solid goes in the pressure slot
+       ! and its pressure unknown in the scalar s4.
+       ft%skip_pressure = .not. this%solid%mat%incompressible
        ft%skip_velocity = .false.
        ft%skip_temperature = .true.
        call ft%write(this%fields, t)

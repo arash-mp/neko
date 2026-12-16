@@ -39,6 +39,7 @@ module solid_operators
   use coefs, only : coef_t
   use solid_material, only : solid_material_t, solid_material_stress, &
        solid_material_tangent, solid_material_viscous, &
+       solid_material_pressure, solid_material_pressure_tangent, &
        SOLID_MATERIAL_LINEAR, SOLID_MATERIAL_STVK, &
        SOLID_MATERIAL_NEO_HOOKEAN, SOLID_MATERIAL_MOONEY_RIVLIN
   use utils, only : neko_error
@@ -46,7 +47,8 @@ module solid_operators
   private
 
   public :: solid_internal_force, solid_tangent_apply, &
-       solid_viscous_force, solid_cheby_start, solid_cheby_step
+       solid_viscous_force, solid_cheby_start, solid_cheby_step, &
+       solid_internal_force_mixed, solid_tangent_apply_mixed
 
 contains
 
@@ -173,6 +175,129 @@ contains
             t(:, :, :, :, 3), Dt, lx)
     end do
   end subroutine solid_tangent_apply
+
+  !> Internal force of an incompressible material,
+  !! \f$ \int_{\Omega_0} (P(H) - p J F^{-T}) : \nabla_0 \phi \f$, and the
+  !! volume constraint at the nodes.
+  !! @param fx, fy, fz Element-local (unassembled) internal force.
+  !! @param c Minus the volume change times the mass matrix,
+  !! \f$ -B (J - 1) \f$, at every node.
+  !! @param H Displacement gradient at every node, updated on exit.
+  !! @param dx, dy, dz Displacement.
+  !! @param p Pressure at the nodes of the displacement.
+  !! @param mat The material.
+  !! @param coef Coefficients of the reference configuration.
+  subroutine solid_internal_force_mixed(fx, fy, fz, c, H, dx, dy, dz, p, &
+       mat, coef)
+    type(coef_t), intent(in) :: coef
+    type(solid_material_t), intent(in) :: mat
+    real(kind=rp), intent(inout), dimension(coef%Xh%lx, coef%Xh%lx, &
+         coef%Xh%lx, coef%msh%nelv) :: fx, fy, fz, c
+    real(kind=rp), intent(inout) :: H(3, 3, coef%Xh%lx, coef%Xh%lx, &
+         coef%Xh%lx, coef%msh%nelv)
+    real(kind=rp), intent(in), dimension(coef%Xh%lx, coef%Xh%lx, &
+         coef%Xh%lx, coef%msh%nelv) :: dx, dy, dz, p
+    real(kind=rp) :: P1(3, 3, coef%Xh%lx, coef%Xh%lx, coef%Xh%lx)
+    real(kind=rp) :: vol
+    integer :: e, i, j, k
+
+    do e = 1, coef%msh%nelv
+       call element_gradient(H(:, :, :, :, :, e), dx(:, :, :, e), &
+            dy(:, :, :, e), dz(:, :, :, e), coef, e)
+       if (element_min_det(H(:, :, :, :, :, e), coef%Xh%lx**3) .le. &
+            0.0_rp) then
+          call neko_error('solid: det(F) <= 0, an element is inverted')
+       end if
+       do k = 1, coef%Xh%lx
+          do j = 1, coef%Xh%lx
+             do i = 1, coef%Xh%lx
+                call solid_material_stress(mat, H(:, :, i, j, k, e), &
+                     P1(:, :, i, j, k))
+                call solid_material_pressure(H(:, :, i, j, k, e), &
+                     p(i, j, k, e), P1(:, :, i, j, k), vol)
+                c(i, j, k, e) = -coef%B(i, j, k, e) * vol
+             end do
+          end do
+       end do
+       call element_weak_divergence(fx(:, :, :, e), fy(:, :, :, e), &
+            fz(:, :, :, e), P1, coef, e)
+    end do
+  end subroutine solid_internal_force_mixed
+
+  !> Tangent of an incompressible material applied to an increment of the
+  !! displacement and of the pressure: the symmetric operator
+  !! \f$ \begin{pmatrix} K & -B^T \\ -B & 0 \end{pmatrix} \f$ without its
+  !! mass term, where K is the stiffness at fixed pressure and B the
+  !! linearised volume change.
+  !! @param au, av, aw Element-local (unassembled) displacement part.
+  !! @param ac Pressure part at the nodes of the displacement,
+  !! \f$ -B \, dJ \f$ with the mass matrix B.
+  !! @param u, v, w Displacement increment.
+  !! @param q Pressure increment at the nodes of the displacement.
+  !! @param H Displacement gradient of the linearisation state.
+  !! @param p Pressure of the linearisation state at the nodes of the
+  !! displacement.
+  !! @param mat The material.
+  !! @param coef Coefficients of the reference configuration.
+  !! @param eta Coefficient of the viscous term, see solid_tangent_apply.
+  subroutine solid_tangent_apply_mixed(au, av, aw, ac, u, v, w, q, H, p, &
+       mat, coef, eta)
+    type(coef_t), intent(in) :: coef
+    type(solid_material_t), intent(in) :: mat
+    real(kind=rp), intent(in) :: eta
+    real(kind=rp), intent(inout), dimension(coef%Xh%lx, coef%Xh%lx, &
+         coef%Xh%lx, coef%msh%nelv) :: au, av, aw, ac
+    real(kind=rp), intent(in), dimension(coef%Xh%lx, coef%Xh%lx, &
+         coef%Xh%lx, coef%msh%nelv) :: u, v, w, q, p
+    real(kind=rp), intent(in) :: H(3, 3, coef%Xh%lx, coef%Xh%lx, &
+         coef%Xh%lx, coef%msh%nelv)
+    real(kind=rp), dimension(coef%Xh%lx, coef%Xh%lx, coef%Xh%lx, 3, 3) :: &
+         g, t
+    real(kind=rp) :: Dt(coef%Xh%lx, coef%Xh%lx)
+    integer :: e, lx
+
+    lx = coef%Xh%lx
+    Dt = transpose(coef%Xh%dx)
+
+    do e = 1, coef%msh%nelv
+       call element_derivatives(g(:, :, :, :, 1), u(:, :, :, e), &
+            coef%Xh%dx, lx)
+       call element_derivatives(g(:, :, :, :, 2), v(:, :, :, e), &
+            coef%Xh%dx, lx)
+       call element_derivatives(g(:, :, :, :, 3), w(:, :, :, e), &
+            coef%Xh%dx, lx)
+       call element_tangent_material(t, g, H(:, :, :, :, :, e), mat, &
+            coef%drdx(:, :, :, e), coef%drdy(:, :, :, e), &
+            coef%drdz(:, :, :, e), coef%dsdx(:, :, :, e), &
+            coef%dsdy(:, :, :, e), coef%dsdz(:, :, :, e), &
+            coef%dtdx(:, :, :, e), coef%dtdy(:, :, :, e), &
+            coef%dtdz(:, :, :, e), coef%jacinv(:, :, :, e), &
+            coef%Xh%w3, lx**3)
+       call element_pressure_add(t, ac(:, :, :, e), g, H(:, :, :, :, :, e), &
+            p(:, :, :, e), q(:, :, :, e), &
+            coef%drdx(:, :, :, e), coef%drdy(:, :, :, e), &
+            coef%drdz(:, :, :, e), coef%dsdx(:, :, :, e), &
+            coef%dsdy(:, :, :, e), coef%dsdz(:, :, :, e), &
+            coef%dtdx(:, :, :, e), coef%dtdy(:, :, :, e), &
+            coef%dtdz(:, :, :, e), coef%jacinv(:, :, :, e), &
+            coef%Xh%w3, lx**3)
+       if (eta .ne. 0.0_rp) then
+          call element_viscous_add(t, g, H(:, :, :, :, :, e), mat%law, eta, &
+               coef%drdx(:, :, :, e), coef%drdy(:, :, :, e), &
+               coef%drdz(:, :, :, e), coef%dsdx(:, :, :, e), &
+               coef%dsdy(:, :, :, e), coef%dsdz(:, :, :, e), &
+               coef%dtdx(:, :, :, e), coef%dtdy(:, :, :, e), &
+               coef%dtdz(:, :, :, e), coef%jacinv(:, :, :, e), &
+               coef%Xh%w3, lx**3)
+       end if
+       call element_derivatives_transpose(au(:, :, :, e), &
+            t(:, :, :, :, 1), Dt, lx)
+       call element_derivatives_transpose(av(:, :, :, e), &
+            t(:, :, :, :, 2), Dt, lx)
+       call element_derivatives_transpose(aw(:, :, :, e), &
+            t(:, :, :, :, 3), Dt, lx)
+    end do
+  end subroutine solid_tangent_apply_mixed
 
   !> Add the viscous force of a velocity field,
   !! \f$ \int_{\Omega_0} P_v(H, \nabla_0 v) : \nabla_0 \phi \f$ with the
@@ -547,6 +672,49 @@ contains
        end do
     end do
   end subroutine element_viscous_add
+
+  !> Add the pressure part of an incompressible material at the n nodes of
+  !! one element to the fluxes t, and give the pressure part c of the
+  !! operator, see `element_tangent_stvk` for the other arguments.
+  !! @param c Minus the increment of the volume change times the mass
+  !! matrix.
+  !! @param p Pressure of the linearisation state.
+  !! @param q Pressure increment.
+  pure subroutine element_pressure_add(t, c, g, H, p, q, rx, ry, rz, &
+       sx, sy, sz, tx, ty, tz, jacinv, w3, n)
+    integer, intent(in) :: n
+    real(kind=rp), intent(inout) :: t(n, 3, 3)
+    real(kind=rp), intent(out) :: c(n)
+    real(kind=rp), intent(in) :: g(n, 3, 3)
+    real(kind=rp), intent(in) :: H(3, 3, n)
+    real(kind=rp), intent(in), dimension(n) :: p, q
+    real(kind=rp), intent(in), dimension(n) :: rx, ry, rz, sx, sy, sz, &
+         tx, ty, tz, jacinv, w3
+    real(kind=rp) :: d(3, 3), s(3, 3), dc
+    integer :: m, a
+
+    do m = 1, n
+       do a = 1, 3
+          d(a, 1) = (g(m, 1, a) * rx(m) + g(m, 2, a) * sx(m) + &
+               g(m, 3, a) * tx(m)) * jacinv(m)
+          d(a, 2) = (g(m, 1, a) * ry(m) + g(m, 2, a) * sy(m) + &
+               g(m, 3, a) * ty(m)) * jacinv(m)
+          d(a, 3) = (g(m, 1, a) * rz(m) + g(m, 2, a) * sz(m) + &
+               g(m, 3, a) * tz(m)) * jacinv(m)
+       end do
+       s = 0.0_rp
+       call solid_material_pressure_tangent(H(:, :, m), p(m), d, q(m), s, dc)
+       c(m) = -w3(m) / jacinv(m) * dc
+       do a = 1, 3
+          t(m, 1, a) = t(m, 1, a) + w3(m) * (s(a, 1) * rx(m) + &
+               s(a, 2) * ry(m) + s(a, 3) * rz(m))
+          t(m, 2, a) = t(m, 2, a) + w3(m) * (s(a, 1) * sx(m) + &
+               s(a, 2) * sy(m) + s(a, 3) * sz(m))
+          t(m, 3, a) = t(m, 3, a) + w3(m) * (s(a, 1) * tx(m) + &
+               s(a, 2) * ty(m) + s(a, 3) * tz(m))
+       end do
+    end do
+  end subroutine element_pressure_add
 
   !> Smallest determinant of the deformation gradient F = I + H at the n
   !! nodes of one element.

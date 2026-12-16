@@ -71,8 +71,10 @@ module solid
        MPI_INTEGER, MPI_SUM
   use solid_material, only : solid_material_t, SOLID_MATERIAL_LINEAR, &
        SOLID_MATERIAL_STVK, SOLID_MATERIAL_NEO_HOOKEAN, &
-       SOLID_MATERIAL_MOONEY_RIVLIN
-  use solid_operators, only : solid_internal_force, solid_viscous_force
+       SOLID_MATERIAL_MOONEY_RIVLIN, solid_material_mean_pressure
+  use solid_operators, only : solid_internal_force, solid_viscous_force, &
+       solid_internal_force_mixed, solid_tangent_apply_mixed
+  use solid_mixed, only : solid_mixed_t, solid_mixed_vec_t
   use solid_operators_device, only : device_solid_internal_force, &
        device_solid_viscous_force
   use ax_solid, only : ax_solid_t
@@ -245,6 +247,23 @@ module solid
      !! with.
      real(kind=rp) :: last_tol = 0.0_rp
 
+     !> Incompressible material: the pressure space, the vectors of the
+     !! MINRES solver (two each of the Lanczos vectors, the preconditioned
+     !! Lanczos vectors and the search directions, used in turns), the
+     !! tolerance of the Newton iteration on the root mean square volume
+     !! change and that value of the last solve, and the preconditioner of
+     !! the Laplacian of the pressure space.
+     type(solid_mixed_t) :: mix
+     type(solid_mixed_vec_t) :: mr_v(2), mr_z(2), mr_w(2)
+     real(kind=rp) :: vol_tol = 0.0_rp
+     real(kind=rp) :: last_vol_res = 0.0_rp
+     character(len=:), allocatable :: pc_p_type
+     type(json_file) :: pc_p_params
+     !> Output of an incompressible material at the nodes of the
+     !! displacement, see output_pressure: the mean pressure and the
+     !! pressure unknown.
+     type(field_t) :: p_mean, p_nodes
+
      !> Number of load increments of a static solve.
      integer :: load_steps = 1
 
@@ -275,12 +294,18 @@ module solid
      procedure, pass(this) :: interface_impedance => &
           solid_interface_impedance
      procedure, pass(this) :: monitor_value => solid_monitor_value
+     procedure, pass(this) :: output_pressure => solid_output_pressure
      procedure, pass(this), private :: newton => solid_newton
      procedure, pass(this), private :: residual => solid_residual
      procedure, pass(this), private :: internal_force => solid_internal_force_bcknd
      procedure, pass(this), private :: bdf_derivative => solid_bdf_derivative
      procedure, pass(this), private :: pc_build => solid_pc_build
      procedure, pass(this), private :: pcg => solid_pcg
+     procedure, pass(this), private :: minres => solid_minres
+     procedure, pass(this), private :: mixed_apply => solid_mixed_apply
+     procedure, pass(this), private :: mixed_precon => solid_mixed_precon
+     procedure, pass(this), private :: mixed_boundary_block => &
+          solid_mixed_boundary_block
      procedure, pass(this), private :: norm => solid_norm
      procedure, pass(this), private :: proj_dot => solid_proj_dot
      procedure, pass(this), private :: proj_orthonormalize => &
@@ -355,7 +380,22 @@ contains
        call json_get(params, 'material.young_modulus', E)
        call json_get(params, 'material.poisson_ratio', nu)
        this%mat%mu = E / (2.0_rp * (1.0_rp + nu))
-       this%mat%lambda = E * nu / ((1.0_rp + nu) * (1.0_rp - 2.0_rp * nu))
+       ! A Poisson ratio of exactly 0.5 is the incompressible material: the
+       ! pressure is an unknown and the law has no volumetric term
+       this%mat%incompressible = nu .eq. 0.5_rp
+       if (this%mat%incompressible) then
+          if (this%mat%law .ne. SOLID_MATERIAL_NEO_HOOKEAN) then
+             call neko_error("solid: material.poisson_ratio 0.5 " // &
+                  "(incompressible) needs the material type 'neo_hookean'")
+          end if
+          if (NEKO_BCKND_DEVICE .eq. 1) then
+             call neko_error('solid: material.poisson_ratio 0.5 ' // &
+                  '(incompressible) is not available on a device yet')
+          end if
+          this%mat%lambda = 0.0_rp
+       else
+          this%mat%lambda = E * nu / ((1.0_rp + nu) * (1.0_rp - 2.0_rp * nu))
+       end if
     end if
     call json_get_or_default(params, 'material.viscosity', this%mat%visc, &
          0.0_rp)
@@ -433,6 +473,21 @@ contains
        end do
     end if
 
+    if (this%mat%incompressible) then
+       ! Polynomial order of the pressure, relative to the order N of the
+       ! displacement
+       call json_get(params, 'pressure_order', str)
+       select case (trim(str))
+       case ('N-1')
+          call this%mix%init(this%msh, this%coef, 1)
+       case ('N-2')
+          call this%mix%init(this%msh, this%coef, 2)
+       case default
+          call neko_error("solid: pressure_order must be 'N-1' or 'N-2'")
+       end select
+       call this%p_mean%init(this%dm, 'solid_p_mean')
+       call this%p_nodes%init(this%dm, 'solid_p_nodes')
+    end if
     call this%setup_bcs(params)
     do c = 1, 3
        call this%fdead(c)%copy_from(HOST_TO_DEVICE, c .eq. 3)
@@ -520,6 +575,43 @@ contains
     end select
     this%bdf_kinematics = this%time_scheme .ne. SOLID_NEWMARK
 
+    if (this%mat%incompressible) then
+       ! The linear system is symmetric and indefinite, which rules out
+       ! what relies on a positive definite tangent
+       if (this%proj_size .gt. 0) then
+          call neko_error('solid: material.poisson_ratio 0.5 ' // &
+               '(incompressible) needs solver.projection_space_size 0')
+       end if
+       if (this%forcing_ew) then
+          call neko_error("solid: material.poisson_ratio 0.5 " // &
+               "(incompressible) needs solver.forcing 'constant'")
+       end if
+       if (this%line_search) then
+          call neko_error("solid: material.poisson_ratio 0.5 " // &
+               "(incompressible) needs newton.line_search 'none'")
+       end if
+       if (trim(this%pc_type) .eq. 'coupled_pmg') then
+          call neko_error('solid: material.poisson_ratio 0.5 ' // &
+               '(incompressible) needs the preconditioner jacobi or ' // &
+               'phmg, coupled_pmg is not available for it')
+       end if
+       if (.not. params%valid_path('solver.pressure_preconditioner')) then
+          call neko_error('solid: material.poisson_ratio 0.5 ' // &
+               '(incompressible) needs solver.pressure_preconditioner')
+       end if
+       call json_get(params, 'newton.volume_tolerance', this%vol_tol)
+       call json_get(params, 'solver.pressure_preconditioner.type', &
+            this%pc_p_type)
+       call json_get(params, 'solver.pressure_preconditioner', &
+            this%pc_p_params)
+       call this%mix%finalize_bcs(this%pc_p_type, this%pc_p_params)
+       do j = 1, 2
+          call this%mix%vec_init(this%mr_v(j))
+          call this%mix%vec_init(this%mr_z(j))
+          call this%mix%vec_init(this%mr_w(j))
+       end do
+    end if
+
     ! Coefficients of the scalar Helmholtz operator that the preconditioner
     ! approximates. The mass term is set when the preconditioner is built.
     call cfill(this%coef%h1, this%mat%lambda + 2.0_rp * this%mat%mu, n)
@@ -544,6 +636,12 @@ contains
     call neko_log%message(log_buf)
     write(log_buf, '(A,ES13.6)') 'viscosity       : ', this%mat%visc
     call neko_log%message(log_buf)
+    if (this%mat%incompressible) then
+       write(log_buf, '(A,I0,A,ES10.3)') &
+            'Incompressible  : pressure lx: ', this%mix%Xp%lx, &
+            '   volume tol: ', this%vol_tol
+       call neko_log%message(log_buf)
+    end if
     if (this%mat%law .eq. SOLID_MATERIAL_MOONEY_RIVLIN) then
        write(log_buf, '(A,ES13.6,A,ES13.6,A,ES13.6)') 'c1              : ', &
             this%mat%c1, '  c2: ', this%mat%c2, '  kappa: ', this%mat%kappa
@@ -559,8 +657,15 @@ contains
        write(log_buf, '(A,A)') 'Time scheme     : ', trim(str)
     end if
     call neko_log%message(log_buf)
-    write(log_buf, '(A,A,A,I0)') 'Linear solver   : cg   preconditioner: ', &
-         trim(this%pc_type), '   projection space: ', this%proj_size
+    if (this%mat%incompressible) then
+       write(log_buf, '(A,A,A,A)') &
+            'Linear solver   : minres   preconditioner: ', &
+            trim(this%pc_type), '   pressure: ', trim(this%pc_p_type)
+    else
+       write(log_buf, '(A,A,A,I0)') &
+            'Linear solver   : cg   preconditioner: ', &
+            trim(this%pc_type), '   projection space: ', this%proj_size
+    end if
     call neko_log%message(log_buf)
     write(log_buf, '(A,I0,A,ES10.3)') '                  max its: ', &
          this%ksp_max_iter, '   rel. tol: ', this%ksp_rel_tol
@@ -648,6 +753,10 @@ contains
           call bc_traction%init_from_components(this%coef)
           do j = 1, size(zones)
              call bc_traction%mark_zone(this%msh%labeled_zones(zones(j)))
+             if (this%mat%incompressible) then
+                call this%mix%bc_free%mark_zone( &
+                     this%msh%labeled_zones(zones(j)))
+             end if
           end do
           call bc_traction%finalize()
           do m = 1, bc_traction%facet_node_msk(0)
@@ -665,6 +774,10 @@ contains
           do j = 1, size(zones)
              call this%bc_interface%mark_zone( &
                   this%msh%labeled_zones(zones(j)))
+             if (this%mat%incompressible) then
+                call this%mix%bc_free%mark_zone( &
+                     this%msh%labeled_zones(zones(j)))
+             end if
           end do
           has_interface = .true.
        case default
@@ -1038,6 +1151,12 @@ contains
 
     call this%gs%op(this%r(1)%x, this%r(2)%x, this%r(3)%x, n, GS_OP_ADD)
     call this%bc_projector%apply(this%r(1)%x, this%r(2)%x, this%r(3)%x, n)
+
+    ! Volume constraint of an incompressible material, tested with the
+    ! pressure space: minus the integral of (J - 1) q
+    if (this%mat%incompressible) then
+       call this%mix%from_nodes(this%mix%rc, this%mix%cq)
+    end if
   end subroutine solid_residual
 
   !> Element-local internal force of the trial displacement in r, and its
@@ -1045,7 +1164,12 @@ contains
   subroutine solid_internal_force_bcknd(this)
     class(solid_t), intent(inout) :: this
 
-    if (NEKO_BCKND_DEVICE .eq. 1) then
+    if (this%mat%incompressible) then
+       call this%mix%to_nodes(this%mix%pq, this%mix%p)
+       call solid_internal_force_mixed(this%r(1)%x, this%r(2)%x, &
+            this%r(3)%x, this%mix%cq, this%H, this%dx%x, this%dy%x, &
+            this%dz%x, this%mix%pq, this%mat, this%coef)
+    else if (NEKO_BCKND_DEVICE .eq. 1) then
        call device_solid_internal_force(this%r(1)%x_d, this%r(2)%x_d, &
             this%r(3)%x_d, this%H_d, this%dx%x_d, this%dy%x_d, this%dz%x_d, &
             this%mat, this%coef)
@@ -1166,6 +1290,201 @@ contains
     call neko_error(trim(log_buf))
   end subroutine solid_pcg
 
+  !> Tangent of an incompressible material applied to an increment of the
+  !! displacement and of the pressure, assembled and with the fixed nodes
+  !! of the displacement set to zero. The linearisation state is the one
+  !! of the last residual.
+  !! @param y The result.
+  !! @param x The increment.
+  subroutine solid_mixed_apply(this, y, x)
+    class(solid_t), intent(inout) :: this
+    type(solid_mixed_vec_t), intent(inout) :: y
+    type(solid_mixed_vec_t), intent(inout) :: x
+    real(kind=rp) :: c
+    integer :: n, i
+
+    n = this%dm%size()
+    call this%mix%to_nodes(this%mix%qq, x%p)
+    call solid_tangent_apply_mixed(y%u(1)%x, y%u(2)%x, y%u(3)%x, &
+         this%mix%cq, x%u(1)%x, x%u(2)%x, x%u(3)%x, this%mix%qq, this%H, &
+         this%mix%pq, this%mat, this%coef, this%tangent%visc_coef)
+
+    c = this%tangent%mass_coef * this%mat%rho
+    do i = 1, 3
+       y%u(i)%x = y%u(i)%x + c * this%coef%B * x%u(i)%x
+       if (associated(this%tangent%bdry)) then
+          y%u(i)%x = y%u(i)%x + &
+               this%tangent%bdry_coef * this%tangent%bdry * x%u(i)%x
+       end if
+    end do
+
+    call this%gs%op(y%u(1)%x, y%u(2)%x, y%u(3)%x, n, GS_OP_ADD)
+    call this%bc_projector%apply(y%u(1)%x, y%u(2)%x, y%u(3)%x, n)
+    call this%mix%from_nodes(y%p, this%mix%cq)
+  end subroutine solid_mixed_apply
+
+  !> Boundary block of the pressure preconditioner: the inverse of the
+  !! lumped Schur complement \f$ B \hat K^{-1} B^T \f$ at the pressure
+  !! nodes of the traction boundaries, with the preconditioner of the
+  !! displacement block for \f$ \hat K^{-1} \f$ and the row sums over the
+  !! boundary nodes, at the current linearisation state.
+  subroutine solid_mixed_boundary_block(this)
+    class(solid_t), intent(inout), target :: this
+    integer :: c, i, m, n, ierr
+    real(kind=rp) :: smin
+
+    n = this%dm%size()
+    associate (x => this%mr_v(1), y => this%mr_z(1), mix => this%mix)
+      do c = 1, 3
+         call field_rzero(x%u(c), n)
+      end do
+      call field_rzero(x%p, mix%dm%size())
+      do i = 1, mix%bc_free%msk(0)
+         x%p%x(mix%bc_free%msk(i), 1, 1, 1) = 1.0_rp
+      end do
+      call this%mixed_apply(y, x)
+      do c = 1, 3
+         call this%pc(c)%pc%solve(x%u(c)%x, y%u(c)%x, n)
+      end do
+      call field_rzero(x%p, mix%dm%size())
+      call this%mixed_apply(y, x)
+
+      call field_rzero(mix%sbi, mix%dm%size())
+      smin = huge(0.0_rp)
+      do i = 1, mix%bc_free%msk(0)
+         m = mix%bc_free%msk(i)
+         smin = min(smin, y%p%x(m, 1, 1, 1))
+         mix%sbi%x(m, 1, 1, 1) = 1.0_rp / y%p%x(m, 1, 1, 1)
+      end do
+      call MPI_Allreduce(MPI_IN_PLACE, smin, 1, MPI_REAL_PRECISION, MPI_MIN, &
+           NEKO_COMM, ierr)
+      if (smin .le. 0.0_rp) then
+         call neko_error('solid: the lumped pressure Schur complement ' // &
+              'on the traction boundaries is not positive')
+      end if
+    end associate
+  end subroutine solid_mixed_boundary_block
+
+  !> Block diagonal preconditioner of the tangent of an incompressible
+  !! material: the scalar preconditioners on the displacement components
+  !! and the pressure preconditioner of the pressure space.
+  subroutine solid_mixed_precon(this, z, r)
+    class(solid_t), intent(inout) :: this
+    type(solid_mixed_vec_t), intent(inout) :: z
+    type(solid_mixed_vec_t), intent(inout) :: r
+    integer :: c
+
+    do c = 1, 3
+       call this%pc(c)%pc%solve(z%u(c)%x, r%u(c)%x, this%dm%size())
+    end do
+    call this%mix%precon(z%p, r%p)
+  end subroutine solid_mixed_precon
+
+  !> Preconditioned MINRES solve (Paige and Saunders, 1975) of the
+  !! symmetric indefinite system of an incompressible material for the
+  !! Newton increments dd and mix%dp, with the right-hand side in r and
+  !! mix%rc and a zero initial guess. Stops when the residual in the norm
+  !! of the preconditioner has dropped by rel_tol.
+  !! @param rel_tol Relative tolerance.
+  !! @param iter Number of iterations taken.
+  subroutine solid_minres(this, rel_tol, iter)
+    class(solid_t), intent(inout), target :: this
+    real(kind=rp), intent(in) :: rel_tol
+    integer, intent(out) :: iter
+    real(kind=rp) :: gam, gam_old, gam_new, eta, eta0, delta
+    real(kind=rp) :: s_old, s_cur, s_new, c_old, c_cur, c_new
+    real(kind=rp) :: a0, a1, a2, a3
+    integer :: n, np, c, ic, io
+    character(len=LOG_SIZE) :: log_buf
+
+    n = this%dm%size()
+    np = this%mix%dm%size()
+    associate (v => this%mr_v, z => this%mr_z, w => this%mr_w, &
+         mix => this%mix)
+      ! Index of the current vector of each pair, and of the other one,
+      ! which holds the previous vector and takes the next one
+      ic = 1
+      io = 2
+      do c = 1, 3
+         call field_rzero(this%dd(c), n)
+         call field_copy(v(ic)%u(c), this%r(c), n)
+         call field_rzero(v(io)%u(c), n)
+         call field_rzero(w(ic)%u(c), n)
+         call field_rzero(w(io)%u(c), n)
+      end do
+      call field_rzero(mix%dp, np)
+      call field_copy(v(ic)%p, mix%rc, np)
+      call field_rzero(v(io)%p, np)
+      call field_rzero(w(ic)%p, np)
+      call field_rzero(w(io)%p, np)
+
+      call this%mixed_precon(z(ic), v(ic))
+      gam = mix%dot(z(ic), v(ic))
+      iter = 0
+      if (gam .eq. 0.0_rp) return
+      if (gam .lt. 0.0_rp) call neko_error('solid: minres, the ' // &
+           'preconditioner is not positive definite')
+      gam = sqrt(gam)
+      eta = gam
+      eta0 = gam
+      gam_old = 1.0_rp
+      s_old = 0.0_rp
+      s_cur = 0.0_rp
+      c_old = 1.0_rp
+      c_cur = 1.0_rp
+
+      do iter = 1, this%ksp_max_iter
+         ! Lanczos step
+         call mix%scale(z(ic), 1.0_rp / gam)
+         call this%mixed_apply(z(io), z(ic))
+         delta = mix%dot(z(io), z(ic))
+         call mix%scale(v(io), -gam / gam_old)
+         call mix%axpy(v(io), z(io), 1.0_rp)
+         call mix%axpy(v(io), v(ic), -delta / gam)
+         call this%mixed_precon(z(io), v(io))
+         gam_new = mix%dot(z(io), v(io))
+         if (gam_new .lt. 0.0_rp) call neko_error('solid: minres, the ' // &
+              'preconditioner is not positive definite')
+         gam_new = sqrt(gam_new)
+
+         ! Givens rotations of the tridiagonal matrix
+         a0 = c_cur * delta - c_old * s_cur * gam
+         a1 = sqrt(a0**2 + gam_new**2)
+         a2 = s_cur * delta + c_old * c_cur * gam
+         a3 = s_old * gam
+         c_new = a0 / a1
+         s_new = gam_new / a1
+
+         ! Search direction and update of the solution
+         call mix%scale(w(io), -a3)
+         call mix%axpy(w(io), z(ic), 1.0_rp)
+         call mix%axpy(w(io), w(ic), -a2)
+         call mix%scale(w(io), 1.0_rp / a1)
+         do c = 1, 3
+            call field_add2s2(this%dd(c), w(io)%u(c), c_new * eta, n)
+         end do
+         call field_add2s2(mix%dp, w(io)%p, c_new * eta, np)
+         eta = -s_new * eta
+
+         c = ic
+         ic = io
+         io = c
+         gam_old = gam
+         gam = gam_new
+         c_old = c_cur
+         c_cur = c_new
+         s_old = s_cur
+         s_cur = s_new
+         if (abs(eta) .le. rel_tol * eta0) return
+      end do
+    end associate
+
+    write(log_buf, '(A,I0,A,ES10.3)') &
+         'solid: minres not converged, iterations ', this%ksp_max_iter, &
+         ', residual drop ', abs(eta) / eta0
+    call neko_error(trim(log_buf))
+  end subroutine solid_minres
+
   !> Newton iteration on the trial displacement.
   !! @param dt Time step, unused for a static problem.
   !! @param dynamic Dynamics with the time scheme if true, statics otherwise.
@@ -1176,7 +1495,7 @@ contains
     logical, intent(in) :: dynamic
     real(kind=rp), intent(in) :: load_factor
     real(kind=rp) :: rnorm, fnorm, c0, cv, newton_tol, b(0:2), beta, gamma
-    real(kind=rp) :: rnorm_old, eta, eta_old, safeguard
+    real(kind=rp) :: rnorm_old, eta, eta_old, safeguard, reduction
     real(kind=rp) :: step, step_new, lo, hi, g, g_lo, g_hi, g_tol
     integer :: it, n, c, cg_iter, ls
     logical :: converged
@@ -1234,6 +1553,12 @@ contains
        end if
     end if
     if (c0 .ne. this%pc_mass_coef) call this%pc_build(c0)
+    ! Pressure block of an incompressible material: the inverse of its
+    ! Schur complement is close to 2 (mu + eta c_v) / B + c_m rho / L
+    if (this%mat%incompressible) then
+       this%mix%a_mass = 2.0_rp * (this%mat%mu + this%tangent%visc_coef)
+       this%mix%a_lap = c0 * this%mat%rho
+    end if
 
     this%last_ksp_iter = 0
     converged = .false.
@@ -1241,8 +1566,10 @@ contains
     this%last_tol = newton_tol
     call trial_residual()
     this%last_res_start = rnorm
+    if (this%mat%incompressible) call this%mixed_boundary_block()
     do it = 0, this%newton_max_iter
-       if (rnorm .le. newton_tol) then
+       if (rnorm .le. newton_tol .and. &
+            this%last_vol_res .le. this%vol_tol) then
           converged = .true.
           this%last_newton_iter = it
           this%last_res_final = rnorm
@@ -1256,6 +1583,9 @@ contains
           if (this%line_search) call field_copy(this%ls_r(c), this%r(c), n)
           call field_cmult(this%r(c), -1.0_rp, n)
        end do
+       if (this%mat%incompressible) then
+          call field_cmult(this%mix%rc, -1.0_rp, this%mix%dm%size())
+       end if
        eta = this%ksp_rel_tol
        if (this%forcing_ew .and. it .gt. 0) then
           ! Eisenstat and Walker (1996), choice 2 with its safeguard, never
@@ -1268,6 +1598,17 @@ contains
        eta_old = eta
        rnorm_old = rnorm
        this%ksp_abs_tol = max(eta * rnorm, 0.1_rp * newton_tol)
+       if (this%mat%incompressible) then
+          ! The same rule as a reduction factor, for the residual that is
+          ! further from a tenth of its tolerance
+          reduction = huge(0.0_rp)
+          if (rnorm .gt. 0.0_rp) reduction = 0.1_rp * newton_tol / rnorm
+          if (this%last_vol_res .gt. 0.0_rp) then
+             reduction = min(reduction, &
+                  0.1_rp * this%vol_tol / this%last_vol_res)
+          end if
+          eta = max(eta, reduction)
+       end if
        ! Take the part of the increment that lies in the space of the
        ! previous increments, and solve only for the rest, if it is above
        ! the tolerance
@@ -1280,7 +1621,12 @@ contains
        do c = 1, 3
           call field_rzero(this%dd(c), n)
        end do
-       if (rnorm .gt. this%ksp_abs_tol) then
+       if (this%mat%incompressible) then
+          ! Displacement and pressure increments together
+          call this%minres(eta, cg_iter)
+          this%last_ksp_iter = this%last_ksp_iter + cg_iter
+          call field_add2(this%mix%p, this%mix%dp, this%mix%dm%size())
+       else if (rnorm .gt. this%ksp_abs_tol) then
           ! The coupled preconditioner follows the linearisation state
           if (this%pc_coupled) then
              call this%pmg%update(this%dx, this%dy, this%dz, &
@@ -1352,6 +1698,11 @@ contains
        write(log_buf, '(A,ES12.5,A,ES12.5)') &
             'solid: Newton not converged, residual ', rnorm, &
             ' load norm ', fnorm
+       if (this%mat%incompressible) then
+          write(log_buf, '(A,ES10.3,A,ES10.3,A,ES10.3)') &
+               'solid: Newton not converged, res. ', rnorm, &
+               ' load ', fnorm, ' volume ', this%last_vol_res
+       end if
        call neko_error(trim(log_buf))
     end if
 
@@ -1409,6 +1760,9 @@ contains
 
       call this%residual(dynamic, load_factor)
       rnorm = this%norm(this%r)
+      if (this%mat%incompressible) then
+         this%last_vol_res = this%mix%volume_error(this%mix%rc)
+      end if
     end subroutine trial_residual
 
     !> Newmark relations of one component, beta = 1/4 and gamma = 1/2:
@@ -1469,6 +1823,11 @@ contains
     integer, intent(out) :: iter
     integer :: n, c
 
+    if (this%mat%incompressible) then
+       call neko_error('solid: material.poisson_ratio 0.5 ' // &
+            '(incompressible) does not answer a uniform pressure, set ' // &
+            'fsi.volume_constraint to false')
+    end if
     n = this%dm%size()
     ! The load of sig in zf, the load that was set back in fif
     do c = 1, 3
@@ -1703,6 +2062,12 @@ contains
        call payload%add_array('solid_sz_n', this%s_n(3)%x, nglb, offset, &
             device_ptr = this%s_n(3)%x_d)
     end if
+    if (this%mat%incompressible) then
+       ! The pressure, on its own space
+       nglb = int(this%msh%glb_nelv, i8) * int(this%mix%Xp%lxyz, i8)
+       offset = int(this%msh%offset_el, i8) * int(this%mix%Xp%lxyz, i8)
+       call payload%add_array('solid_p_n', this%mix%p%x, nglb, offset)
+    end if
     this%chkp_state(3) = real(this%time_scheme, kind=rp)
     call payload%add_array('solid_state', this%chkp_state, &
          replicated = .true.)
@@ -1757,6 +2122,35 @@ contains
     ! next solve is formed with
     call this%internal_force()
   end subroutine solid_restart
+
+  !> Pressure fields of an incompressible material for the output, of the
+  !! state of the last solve: the pressure unknown interpolated to the
+  !! nodes of the displacement in p_nodes, and the mean pressure,
+  !! \f$ -\mathrm{tr}\, \sigma / 3 \f$ of the Cauchy stress, in p_mean.
+  !! @details The mean pressure is formed node by node with the
+  !! displacement gradient of each element, so it is not continuous
+  !! across the element faces.
+  subroutine solid_output_pressure(this)
+    class(solid_t), intent(inout) :: this
+    integer :: e, i, j, k
+
+    if (.not. this%mat%incompressible) then
+       call neko_error('solid: only an incompressible material has ' // &
+            'a pressure')
+    end if
+    call this%mix%to_nodes(this%p_nodes%x, this%mix%p)
+    do e = 1, this%msh%nelv
+       do k = 1, this%Xh%lx
+          do j = 1, this%Xh%lx
+             do i = 1, this%Xh%lx
+                this%p_mean%x(i, j, k, e) = solid_material_mean_pressure( &
+                     this%mat, this%H(:, :, i, j, k, e), &
+                     this%p_nodes%x(i, j, k, e))
+             end do
+          end do
+       end do
+    end do
+  end subroutine solid_output_pressure
 
   !> Set the interface load from the Cauchy stress of the fluid.
   !! @details The load on the solid is \f$ \sigma_f \, n \, da \f$ with n
@@ -1888,6 +2282,21 @@ contains
     integer :: c, j
 
     call this%pmg%free()
+    if (this%mat%incompressible) then
+       do j = 1, 2
+          do c = 1, 3
+             call this%mr_v(j)%u(c)%free()
+             call this%mr_z(j)%u(c)%free()
+             call this%mr_w(j)%u(c)%free()
+          end do
+          call this%mr_v(j)%p%free()
+          call this%mr_z(j)%p%free()
+          call this%mr_w(j)%p%free()
+       end do
+       call this%mix%free()
+       call this%p_mean%free()
+       call this%p_nodes%free()
+    end if
     do c = 1, 3
        if (allocated(this%pc(c)%pc)) then
           call this%pc(c)%pc%free()
