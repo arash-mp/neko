@@ -45,7 +45,10 @@ module solid_operators_device
   private
 
   public :: device_solid_internal_force, device_solid_tangent_apply, &
-       device_solid_viscous_force, &
+       device_solid_viscous_force, device_solid_internal_force_mixed, &
+       device_solid_tangent_apply_mixed, device_solid_volume_ratio, &
+       device_solid_mixed_dot, device_solid_mixed_lanczos, &
+       device_solid_mixed_update, device_solid_mixed_precon, &
        device_solid_cheby_start, device_solid_cheby_step
 
 #ifdef HAVE_HIP
@@ -80,6 +83,90 @@ module solid_operators_device
        integer(c_int) :: law, mode, nelv, lx
        real(c_rp) :: lambda, mu, c1, c2, kappa, visc
      end subroutine hip_solid_tangent_apply
+  end interface
+  interface
+     subroutine hip_solid_mixed_force(fu_d, fv_d, fw_d, c_d, h_d, u_d, v_d, &
+          w_d, p_d, dx_d, drdx_d, drdy_d, drdz_d, dsdx_d, dsdy_d, dsdz_d, &
+          dtdx_d, dtdy_d, dtdz_d, jacinv_d, w3_d, law, lambda, mu, &
+          c1, c2, kappa, nelv, lx) bind(c, name = 'hip_solid_mixed_force')
+       use, intrinsic :: iso_c_binding, only : c_ptr, c_int
+       import c_rp
+       type(c_ptr), value :: fu_d, fv_d, fw_d, c_d, h_d, u_d, v_d, w_d, p_d
+       type(c_ptr), value :: dx_d, drdx_d, drdy_d, drdz_d
+       type(c_ptr), value :: dsdx_d, dsdy_d, dsdz_d
+       type(c_ptr), value :: dtdx_d, dtdy_d, dtdz_d
+       type(c_ptr), value :: jacinv_d, w3_d
+       integer(c_int) :: law, nelv, lx
+       real(c_rp) :: lambda, mu, c1, c2, kappa
+     end subroutine hip_solid_mixed_force
+
+     subroutine hip_solid_mixed_tangent(fu_d, fv_d, fw_d, c_d, h_d, u_d, &
+          v_d, w_d, p_d, q_d, dx_d, drdx_d, drdy_d, drdz_d, dsdx_d, dsdy_d, &
+          dsdz_d, dtdx_d, dtdy_d, dtdz_d, jacinv_d, w3_d, law, lambda, mu, &
+          c1, c2, kappa, visc, mass, nelv, lx) &
+          bind(c, name = 'hip_solid_mixed_tangent')
+       use, intrinsic :: iso_c_binding, only : c_ptr, c_int
+       import c_rp
+       type(c_ptr), value :: fu_d, fv_d, fw_d, c_d, h_d, u_d, v_d, w_d
+       type(c_ptr), value :: p_d, q_d
+       type(c_ptr), value :: dx_d, drdx_d, drdy_d, drdz_d
+       type(c_ptr), value :: dsdx_d, dsdy_d, dsdz_d
+       type(c_ptr), value :: dtdx_d, dtdy_d, dtdz_d
+       type(c_ptr), value :: jacinv_d, w3_d
+       integer(c_int) :: law, nelv, lx
+       real(c_rp) :: lambda, mu, c1, c2, kappa, visc, mass
+     end subroutine hip_solid_mixed_tangent
+
+     subroutine hip_solid_mixed_dot(s_d, a1_d, a2_d, a3_d, ap_d, &
+          b1_d, b2_d, b3_d, bp_d, mult_d, multp_d, n, np) &
+          bind(c, name = 'hip_solid_mixed_dot')
+       use, intrinsic :: iso_c_binding, only : c_ptr, c_int
+       type(c_ptr), value :: s_d, a1_d, a2_d, a3_d, ap_d
+       type(c_ptr), value :: b1_d, b2_d, b3_d, bp_d, mult_d, multp_d
+       integer(c_int) :: n, np
+     end subroutine hip_solid_mixed_dot
+
+     subroutine hip_solid_mixed_lanczos(v1_d, v2_d, v3_d, vp_d, &
+          z1_d, z2_d, z3_d, zp_d, vc1_d, vc2_d, vc3_d, vcp_d, a, b, n, np) &
+          bind(c, name = 'hip_solid_mixed_lanczos')
+       use, intrinsic :: iso_c_binding, only : c_ptr, c_int
+       import c_rp
+       type(c_ptr), value :: v1_d, v2_d, v3_d, vp_d, z1_d, z2_d, z3_d, zp_d
+       type(c_ptr), value :: vc1_d, vc2_d, vc3_d, vcp_d
+       real(c_rp) :: a, b
+       integer(c_int) :: n, np
+     end subroutine hip_solid_mixed_lanczos
+
+     subroutine hip_solid_mixed_update(x1_d, x2_d, x3_d, xp_d, &
+          w1_d, w2_d, w3_d, wp_d, wc1_d, wc2_d, wc3_d, wcp_d, &
+          zc1_d, zc2_d, zc3_d, zcp_d, z1_d, z2_d, z3_d, zp_d, &
+          a1, a2, a3, s, t, n, np) &
+          bind(c, name = 'hip_solid_mixed_update')
+       use, intrinsic :: iso_c_binding, only : c_ptr, c_int
+       import c_rp
+       type(c_ptr), value :: x1_d, x2_d, x3_d, xp_d, w1_d, w2_d, w3_d, wp_d
+       type(c_ptr), value :: wc1_d, wc2_d, wc3_d, wcp_d
+       type(c_ptr), value :: zc1_d, zc2_d, zc3_d, zcp_d
+       type(c_ptr), value :: z1_d, z2_d, z3_d, zp_d
+       real(c_rp) :: a1, a2, a3, s, t
+       integer(c_int) :: n, np
+     end subroutine hip_solid_mixed_update
+
+     subroutine hip_solid_mixed_precon(z_d, r_d, zl_d, binv_d, omsk_d, &
+          sbi_d, am, al, n) bind(c, name = 'hip_solid_mixed_precon')
+       use, intrinsic :: iso_c_binding, only : c_ptr, c_int
+       import c_rp
+       type(c_ptr), value :: z_d, r_d, zl_d, binv_d, omsk_d, sbi_d
+       real(c_rp) :: am, al
+       integer(c_int) :: n
+     end subroutine hip_solid_mixed_precon
+
+     subroutine hip_solid_volume_ratio(j_d, h_d, n) &
+          bind(c, name = 'hip_solid_volume_ratio')
+       use, intrinsic :: iso_c_binding, only : c_ptr, c_int
+       type(c_ptr), value :: j_d, h_d
+       integer(c_int) :: n
+     end subroutine hip_solid_volume_ratio
   end interface
   interface
      subroutine hip_solid_cheby_start(z1_d, z2_d, z3_d, d1_d, d2_d, d3_d, &
@@ -139,6 +226,91 @@ module solid_operators_device
        integer(c_int) :: law, mode, nelv, lx
        real(c_rp) :: lambda, mu, c1, c2, kappa, visc
      end subroutine cuda_solid_tangent_apply
+  end interface
+
+  interface
+     subroutine cuda_solid_mixed_force(fu_d, fv_d, fw_d, c_d, h_d, u_d, v_d, &
+          w_d, p_d, dx_d, drdx_d, drdy_d, drdz_d, dsdx_d, dsdy_d, dsdz_d, &
+          dtdx_d, dtdy_d, dtdz_d, jacinv_d, w3_d, law, lambda, mu, &
+          c1, c2, kappa, nelv, lx) bind(c, name = 'cuda_solid_mixed_force')
+       use, intrinsic :: iso_c_binding, only : c_ptr, c_int
+       import c_rp
+       type(c_ptr), value :: fu_d, fv_d, fw_d, c_d, h_d, u_d, v_d, w_d, p_d
+       type(c_ptr), value :: dx_d, drdx_d, drdy_d, drdz_d
+       type(c_ptr), value :: dsdx_d, dsdy_d, dsdz_d
+       type(c_ptr), value :: dtdx_d, dtdy_d, dtdz_d
+       type(c_ptr), value :: jacinv_d, w3_d
+       integer(c_int) :: law, nelv, lx
+       real(c_rp) :: lambda, mu, c1, c2, kappa
+     end subroutine cuda_solid_mixed_force
+
+     subroutine cuda_solid_mixed_tangent(fu_d, fv_d, fw_d, c_d, h_d, u_d, &
+          v_d, w_d, p_d, q_d, dx_d, drdx_d, drdy_d, drdz_d, dsdx_d, dsdy_d, &
+          dsdz_d, dtdx_d, dtdy_d, dtdz_d, jacinv_d, w3_d, law, lambda, mu, &
+          c1, c2, kappa, visc, mass, nelv, lx) &
+          bind(c, name = 'cuda_solid_mixed_tangent')
+       use, intrinsic :: iso_c_binding, only : c_ptr, c_int
+       import c_rp
+       type(c_ptr), value :: fu_d, fv_d, fw_d, c_d, h_d, u_d, v_d, w_d
+       type(c_ptr), value :: p_d, q_d
+       type(c_ptr), value :: dx_d, drdx_d, drdy_d, drdz_d
+       type(c_ptr), value :: dsdx_d, dsdy_d, dsdz_d
+       type(c_ptr), value :: dtdx_d, dtdy_d, dtdz_d
+       type(c_ptr), value :: jacinv_d, w3_d
+       integer(c_int) :: law, nelv, lx
+       real(c_rp) :: lambda, mu, c1, c2, kappa, visc, mass
+     end subroutine cuda_solid_mixed_tangent
+
+     subroutine cuda_solid_mixed_dot(s_d, a1_d, a2_d, a3_d, ap_d, &
+          b1_d, b2_d, b3_d, bp_d, mult_d, multp_d, n, np) &
+          bind(c, name = 'cuda_solid_mixed_dot')
+       use, intrinsic :: iso_c_binding, only : c_ptr, c_int
+       type(c_ptr), value :: s_d, a1_d, a2_d, a3_d, ap_d
+       type(c_ptr), value :: b1_d, b2_d, b3_d, bp_d, mult_d, multp_d
+       integer(c_int) :: n, np
+     end subroutine cuda_solid_mixed_dot
+
+     subroutine cuda_solid_mixed_lanczos(v1_d, v2_d, v3_d, vp_d, &
+          z1_d, z2_d, z3_d, zp_d, vc1_d, vc2_d, vc3_d, vcp_d, a, b, n, np) &
+          bind(c, name = 'cuda_solid_mixed_lanczos')
+       use, intrinsic :: iso_c_binding, only : c_ptr, c_int
+       import c_rp
+       type(c_ptr), value :: v1_d, v2_d, v3_d, vp_d, z1_d, z2_d, z3_d, zp_d
+       type(c_ptr), value :: vc1_d, vc2_d, vc3_d, vcp_d
+       real(c_rp) :: a, b
+       integer(c_int) :: n, np
+     end subroutine cuda_solid_mixed_lanczos
+
+     subroutine cuda_solid_mixed_update(x1_d, x2_d, x3_d, xp_d, &
+          w1_d, w2_d, w3_d, wp_d, wc1_d, wc2_d, wc3_d, wcp_d, &
+          zc1_d, zc2_d, zc3_d, zcp_d, z1_d, z2_d, z3_d, zp_d, &
+          a1, a2, a3, s, t, n, np) &
+          bind(c, name = 'cuda_solid_mixed_update')
+       use, intrinsic :: iso_c_binding, only : c_ptr, c_int
+       import c_rp
+       type(c_ptr), value :: x1_d, x2_d, x3_d, xp_d, w1_d, w2_d, w3_d, wp_d
+       type(c_ptr), value :: wc1_d, wc2_d, wc3_d, wcp_d
+       type(c_ptr), value :: zc1_d, zc2_d, zc3_d, zcp_d
+       type(c_ptr), value :: z1_d, z2_d, z3_d, zp_d
+       real(c_rp) :: a1, a2, a3, s, t
+       integer(c_int) :: n, np
+     end subroutine cuda_solid_mixed_update
+
+     subroutine cuda_solid_mixed_precon(z_d, r_d, zl_d, binv_d, omsk_d, &
+          sbi_d, am, al, n) bind(c, name = 'cuda_solid_mixed_precon')
+       use, intrinsic :: iso_c_binding, only : c_ptr, c_int
+       import c_rp
+       type(c_ptr), value :: z_d, r_d, zl_d, binv_d, omsk_d, sbi_d
+       real(c_rp) :: am, al
+       integer(c_int) :: n
+     end subroutine cuda_solid_mixed_precon
+
+     subroutine cuda_solid_volume_ratio(j_d, h_d, n) &
+          bind(c, name = 'cuda_solid_volume_ratio')
+       use, intrinsic :: iso_c_binding, only : c_ptr, c_int
+       type(c_ptr), value :: j_d, h_d
+       integer(c_int) :: n
+     end subroutine cuda_solid_volume_ratio
   end interface
 
   interface
@@ -274,6 +446,202 @@ contains
     call neko_error('solid: the device backend must be CUDA or HIP')
 #endif
   end subroutine stress_divergence
+
+  !> Internal force of an incompressible material and the volume
+  !! constraint at the nodes, see `solid_internal_force_mixed`.
+  !! @param fx_d, fy_d, fz_d Element-local (unassembled) internal force.
+  !! @param c_d Minus the volume change times the mass matrix at every
+  !! node.
+  !! @param h_d Displacement gradient at every node, (3, 3, node), updated
+  !! on exit.
+  !! @param u_d, v_d, w_d Displacement.
+  !! @param p_d Pressure at the nodes of the displacement.
+  !! @param mat The material.
+  !! @param coef Coefficients of the reference configuration.
+  subroutine device_solid_internal_force_mixed(fx_d, fy_d, fz_d, c_d, h_d, &
+       u_d, v_d, w_d, p_d, mat, coef)
+    type(c_ptr), intent(in) :: fx_d, fy_d, fz_d, c_d, h_d, u_d, v_d, w_d
+    type(c_ptr), intent(in) :: p_d
+    type(solid_material_t), intent(in) :: mat
+    type(coef_t), intent(in) :: coef
+
+    if (coef%msh%nelv .eq. 0) return
+
+#ifdef HAVE_HIP
+    call hip_solid_mixed_force(fx_d, fy_d, fz_d, c_d, h_d, u_d, v_d, w_d, &
+         p_d, coef%Xh%dx_d, coef%drdx_d, coef%drdy_d, coef%drdz_d, &
+         coef%dsdx_d, coef%dsdy_d, coef%dsdz_d, &
+         coef%dtdx_d, coef%dtdy_d, coef%dtdz_d, &
+         coef%jacinv_d, coef%Xh%w3_d, mat%law, mat%lambda, mat%mu, &
+         mat%c1, mat%c2, mat%kappa, coef%msh%nelv, coef%Xh%lx)
+#elif HAVE_CUDA
+    call cuda_solid_mixed_force(fx_d, fy_d, fz_d, c_d, h_d, u_d, v_d, w_d, &
+         p_d, coef%Xh%dx_d, coef%drdx_d, coef%drdy_d, coef%drdz_d, &
+         coef%dsdx_d, coef%dsdy_d, coef%dsdz_d, &
+         coef%dtdx_d, coef%dtdy_d, coef%dtdz_d, &
+         coef%jacinv_d, coef%Xh%w3_d, mat%law, mat%lambda, mat%mu, &
+         mat%c1, mat%c2, mat%kappa, coef%msh%nelv, coef%Xh%lx)
+#else
+    call neko_error('solid: the device backend must be CUDA or HIP')
+#endif
+  end subroutine device_solid_internal_force_mixed
+
+  !> Tangent of an incompressible material applied to an increment of the
+  !! displacement and of the pressure, without its mass term, see
+  !! `solid_tangent_apply_mixed`.
+  !! @param au_d, av_d, aw_d Element-local (unassembled) displacement part.
+  !! @param ac_d Pressure part at the nodes of the displacement.
+  !! @param u_d, v_d, w_d Displacement increment.
+  !! @param q_d Pressure increment at the nodes of the displacement.
+  !! @param h_d Displacement gradient of the linearisation state,
+  !! (3, 3, node).
+  !! @param p_d Pressure of the linearisation state at the nodes of the
+  !! displacement.
+  !! @param mat The material.
+  !! @param coef Coefficients of the reference configuration.
+  !! @param eta Coefficient of the viscous term, 0 for none.
+  !! @param mass Coefficient of the mass term, mass times the mass matrix
+  !! times the displacement increment, which is added to the result.
+  subroutine device_solid_tangent_apply_mixed(au_d, av_d, aw_d, ac_d, u_d, &
+       v_d, w_d, q_d, h_d, p_d, mat, coef, eta, mass)
+    type(c_ptr), intent(in) :: au_d, av_d, aw_d, ac_d, u_d, v_d, w_d, q_d
+    type(c_ptr), intent(in) :: h_d, p_d
+    type(solid_material_t), intent(in) :: mat
+    type(coef_t), intent(in) :: coef
+    real(kind=rp), intent(in) :: eta
+    real(kind=rp), intent(in) :: mass
+
+    if (coef%msh%nelv .eq. 0) return
+
+#ifdef HAVE_HIP
+    call hip_solid_mixed_tangent(au_d, av_d, aw_d, ac_d, h_d, u_d, v_d, &
+         w_d, p_d, q_d, coef%Xh%dx_d, coef%drdx_d, coef%drdy_d, &
+         coef%drdz_d, coef%dsdx_d, coef%dsdy_d, coef%dsdz_d, &
+         coef%dtdx_d, coef%dtdy_d, coef%dtdz_d, &
+         coef%jacinv_d, coef%Xh%w3_d, mat%law, mat%lambda, mat%mu, &
+         mat%c1, mat%c2, mat%kappa, eta, mass, coef%msh%nelv, coef%Xh%lx)
+#elif HAVE_CUDA
+    call cuda_solid_mixed_tangent(au_d, av_d, aw_d, ac_d, h_d, u_d, v_d, &
+         w_d, p_d, q_d, coef%Xh%dx_d, coef%drdx_d, coef%drdy_d, &
+         coef%drdz_d, coef%dsdx_d, coef%dsdy_d, coef%dsdz_d, &
+         coef%dtdx_d, coef%dtdy_d, coef%dtdz_d, &
+         coef%jacinv_d, coef%Xh%w3_d, mat%law, mat%lambda, mat%mu, &
+         mat%c1, mat%c2, mat%kappa, eta, mass, coef%msh%nelv, coef%Xh%lx)
+#else
+    call neko_error('solid: the device backend must be CUDA or HIP')
+#endif
+  end subroutine device_solid_tangent_apply_mixed
+
+  !> Volume ratio \f$ J = \det (I + H) \f$ at n nodes.
+  !! @param j_d The volume ratio.
+  !! @param h_d Displacement gradient, (3, 3, node).
+  subroutine device_solid_volume_ratio(j_d, h_d, n)
+    type(c_ptr), intent(in) :: j_d, h_d
+    integer, intent(in) :: n
+
+    if (n .eq. 0) return
+
+#ifdef HAVE_HIP
+    call hip_solid_volume_ratio(j_d, h_d, n)
+#elif HAVE_CUDA
+    call cuda_solid_volume_ratio(j_d, h_d, n)
+#else
+    call neko_error('solid: the device backend must be CUDA or HIP')
+#endif
+  end subroutine device_solid_volume_ratio
+
+  !> Pointwise terms of the inner product of two vectors of displacement
+  !! (n values per component) and pressure (np values), with the
+  !! multiplicities, in s (n values).
+  subroutine device_solid_mixed_dot(s_d, a1_d, a2_d, a3_d, ap_d, b1_d, &
+       b2_d, b3_d, bp_d, mult_d, multp_d, n, np)
+    type(c_ptr), intent(in) :: s_d, a1_d, a2_d, a3_d, ap_d
+    type(c_ptr), intent(in) :: b1_d, b2_d, b3_d, bp_d, mult_d, multp_d
+    integer, intent(in) :: n, np
+
+    if (n .eq. 0) return
+
+#ifdef HAVE_HIP
+    call hip_solid_mixed_dot(s_d, a1_d, a2_d, a3_d, ap_d, b1_d, b2_d, &
+         b3_d, bp_d, mult_d, multp_d, n, np)
+#elif HAVE_CUDA
+    call cuda_solid_mixed_dot(s_d, a1_d, a2_d, a3_d, ap_d, b1_d, b2_d, &
+         b3_d, bp_d, mult_d, multp_d, n, np)
+#else
+    call neko_error('solid: the device backend must be CUDA or HIP')
+#endif
+  end subroutine device_solid_mixed_dot
+
+  !> Lanczos step on displacement and pressure at once,
+  !! \f$ v = a v + z + b v_c \f$.
+  subroutine device_solid_mixed_lanczos(v1_d, v2_d, v3_d, vp_d, z1_d, &
+       z2_d, z3_d, zp_d, vc1_d, vc2_d, vc3_d, vcp_d, a, b, n, np)
+    type(c_ptr), intent(in) :: v1_d, v2_d, v3_d, vp_d, z1_d, z2_d, z3_d, zp_d
+    type(c_ptr), intent(in) :: vc1_d, vc2_d, vc3_d, vcp_d
+    real(kind=rp), intent(in) :: a, b
+    integer, intent(in) :: n, np
+
+    if (n .eq. 0) return
+
+#ifdef HAVE_HIP
+    call hip_solid_mixed_lanczos(v1_d, v2_d, v3_d, vp_d, z1_d, z2_d, z3_d, &
+         zp_d, vc1_d, vc2_d, vc3_d, vcp_d, a, b, n, np)
+#elif HAVE_CUDA
+    call cuda_solid_mixed_lanczos(v1_d, v2_d, v3_d, vp_d, z1_d, z2_d, &
+         z3_d, zp_d, vc1_d, vc2_d, vc3_d, vcp_d, a, b, n, np)
+#else
+    call neko_error('solid: the device backend must be CUDA or HIP')
+#endif
+  end subroutine device_solid_mixed_lanczos
+
+  !> Search direction \f$ w = (z_c - a_3 w - a_2 w_c) / a_1 \f$, solution
+  !! \f$ x = x + s w \f$ and scaling \f$ z = t z \f$ on displacement and
+  !! pressure at once.
+  subroutine device_solid_mixed_update(x1_d, x2_d, x3_d, xp_d, w1_d, w2_d, &
+       w3_d, wp_d, wc1_d, wc2_d, wc3_d, wcp_d, zc1_d, zc2_d, zc3_d, zcp_d, &
+       z1_d, z2_d, z3_d, zp_d, a1, a2, a3, s, t, n, np)
+    type(c_ptr), intent(in) :: x1_d, x2_d, x3_d, xp_d, w1_d, w2_d, w3_d, wp_d
+    type(c_ptr), intent(in) :: wc1_d, wc2_d, wc3_d, wcp_d
+    type(c_ptr), intent(in) :: zc1_d, zc2_d, zc3_d, zcp_d
+    type(c_ptr), intent(in) :: z1_d, z2_d, z3_d, zp_d
+    real(kind=rp), intent(in) :: a1, a2, a3, s, t
+    integer, intent(in) :: n, np
+
+    if (n .eq. 0) return
+
+#ifdef HAVE_HIP
+    call hip_solid_mixed_update(x1_d, x2_d, x3_d, xp_d, w1_d, w2_d, w3_d, &
+         wp_d, wc1_d, wc2_d, wc3_d, wcp_d, zc1_d, zc2_d, zc3_d, zcp_d, z1_d, &
+         z2_d, z3_d, zp_d, a1, a2, a3, s, t, n, np)
+#elif HAVE_CUDA
+    call cuda_solid_mixed_update(x1_d, x2_d, x3_d, xp_d, w1_d, w2_d, w3_d, &
+         wp_d, wc1_d, wc2_d, wc3_d, wcp_d, zc1_d, zc2_d, zc3_d, zcp_d, z1_d, &
+         z2_d, z3_d, zp_d, a1, a2, a3, s, t, n, np)
+#else
+    call neko_error('solid: the device backend must be CUDA or HIP')
+#endif
+  end subroutine device_solid_mixed_update
+
+  !> Pressure preconditioner from its parts,
+  !! \f$ z = (a_m B^{-1} r + a_l z_l) o + s r \f$.
+  subroutine device_solid_mixed_precon(z_d, r_d, zl_d, binv_d, omsk_d, &
+       sbi_d, am, al, n)
+    type(c_ptr), intent(in) :: z_d, r_d, zl_d, binv_d, omsk_d, sbi_d
+    real(kind=rp), intent(in) :: am, al
+    integer, intent(in) :: n
+
+    if (n .eq. 0) return
+
+#ifdef HAVE_HIP
+    call hip_solid_mixed_precon(z_d, r_d, zl_d, binv_d, omsk_d, sbi_d, am, &
+         al, n)
+#elif HAVE_CUDA
+    call cuda_solid_mixed_precon(z_d, r_d, zl_d, binv_d, omsk_d, sbi_d, &
+         am, al, n)
+#else
+    call neko_error('solid: the device backend must be CUDA or HIP')
+#endif
+  end subroutine device_solid_mixed_precon
 
   !> First step of a Chebyshev smoother on the three components at once,
   !! \f$ d = b D^{-1} r \f$ and \f$ z = z + d \f$.

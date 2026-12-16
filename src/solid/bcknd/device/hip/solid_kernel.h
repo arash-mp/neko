@@ -404,6 +404,56 @@ __inline__ __device__ void solid_material_viscous(const int law,
 }
 
 /**
+ * Pressure part of an incompressible material: the stress -p J F^{-T} added
+ * to P, and the volume change J - 1 in c.
+ */
+template< typename T >
+__inline__ __device__ void solid_material_pressure(const T * H,
+                                                   const T pr,
+                                                   T * P,
+                                                   T * c) {
+  T F[9];
+  T G[9];
+  const T J = solid_deformation<T>(H, F, G);
+  for (int b = 0; b < 3; b++) {
+    for (int a = 0; a < 3; a++) {
+      P[a + 3*b] -= pr * J * G[b + 3*a];
+    }
+  }
+  *c = J - 1.0;
+}
+
+/**
+ * Increment of the pressure part of an incompressible material for the
+ * increment dH of the displacement gradient and dpr of the pressure, added
+ * to dP, and the increment of the volume change in dc. With G = F^{-1},
+ * M = G dH and th = tr M: d(J G^T) = J (th G^T - (M G)^T) and dJ = J th.
+ */
+template< typename T >
+__inline__ __device__ void solid_material_pressure_tangent(const T * H,
+                                                           const T pr,
+                                                           const T * dH,
+                                                           const T dpr,
+                                                           T * dP,
+                                                           T * dc) {
+  T F[9];
+  T G[9];
+  T M[9];
+  T MG[9];
+  const T J = solid_deformation<T>(H, F, G);
+  solid_matmul<T>(G, dH, M);
+  solid_matmul<T>(M, G, MG);
+  const T th = M[0] + M[4] + M[8];
+  for (int b = 0; b < 3; b++) {
+    for (int a = 0; a < 3; a++) {
+      dP[a + 3*b] += -(dpr + pr * th) * J * G[b + 3*a]
+        + pr * J * MG[b + 3*a];
+    }
+  }
+  *dc = J * th;
+}
+
+/**
  * Weak divergence of the stress of a displacement field, one element per
  * block, all integrals over the reference configuration.
  *
@@ -415,8 +465,17 @@ __inline__ __device__ void solid_material_viscous(const int law,
  * MODE = 2: viscous force of the velocity (u, v, w), added to the result.
  * The stress is the viscous stress of G at the gradient in h, with the
  * viscosity visc.
+ * MODE = 3: internal force of an incompressible material, MODE = 0 with the
+ * stress of the pressure pr added. cv takes the volume constraint at the
+ * nodes, minus the volume change times the mass matrix.
+ * MODE = 4: tangent of an incompressible material applied to (u, v, w) and
+ * to the pressure increment dpr, MODE = 1 with the increment of the stress
+ * of the pressure at the pressure pr added. cv takes minus the increment
+ * of the volume change times the mass matrix. The mass term, mass times the
+ * mass matrix times (u, v, w), is added to the result.
  *
- * h holds the 3x3 gradient of every node, h[a + 3*b + 9*node].
+ * h holds the 3x3 gradient of every node, h[a + 3*b + 9*node]. pr, dpr, cv
+ * and mass are used in the modes 3 and 4 only.
  */
 template< typename T, const int LX, const int MODE >
 __global__ void __launch_bounds__(LX*LX,3)
@@ -445,7 +504,11 @@ __global__ void __launch_bounds__(LX*LX,3)
                                  const T c1,
                                  const T c2,
                                  const T kappa,
-                                 const T visc) {
+                                 const T visc,
+                                 const T * __restrict__ pr,
+                                 const T * __restrict__ dpr,
+                                 T * __restrict__ cv,
+                                 const T mass) {
 
   __shared__ T shdx[LX * LX];
 
@@ -597,6 +660,31 @@ __global__ void __launch_bounds__(LX*LX,3)
       }
       solid_material_viscous<T>(law, visc, H, G, P);
     }
+    else if (MODE == 3) {
+      T vol;
+#pragma unroll
+      for (int c = 0; c < 9; c++) {
+        h[c + 9*(ijk+ele)] = G[c];
+      }
+      solid_material_stress<T>(law, lambda, mu, c1, c2, kappa, G, P);
+      solid_material_pressure<T>(G, pr[ijk+ele], P, &vol);
+      cv[ijk+ele] = -wq / jacinv_local * vol;
+    }
+    else if (MODE == 4) {
+      T H[9];
+      T dvol;
+#pragma unroll
+      for (int c = 0; c < 9; c++) {
+        H[c] = h[c + 9*(ijk+ele)];
+      }
+      solid_material_tangent<T>(law, lambda, mu, c1, c2, kappa, H, G, P);
+      solid_material_pressure_tangent<T>(H, pr[ijk+ele], G, dpr[ijk+ele],
+                                         P, &dvol);
+      if (visc != 0.0) {
+        solid_material_viscous<T>(law, visc, H, G, P);
+      }
+      cv[ijk+ele] = -wq / jacinv_local * dvol;
+    }
     else {
 #pragma unroll
       for (int c = 0; c < 9; c++) {
@@ -666,11 +754,188 @@ __global__ void __launch_bounds__(LX*LX,3)
       fv[ij + k*LX*LX + ele] += rvw[k];
       fw[ij + k*LX*LX + ele] += rww[k];
     }
+    else if (MODE == 4) {
+      const T bm = mass * weight3[ij + k*LX*LX] / jacinv[ij + k*LX*LX + ele];
+      fu[ij + k*LX*LX + ele] = ruw[k] + bm * ru[k];
+      fv[ij + k*LX*LX + ele] = rvw[k] + bm * rv[k];
+      fw[ij + k*LX*LX + ele] = rww[k] + bm * rw[k];
+    }
     else {
       fu[ij + k*LX*LX + ele] = ruw[k];
       fv[ij + k*LX*LX + ele] = rvw[k];
       fw[ij + k*LX*LX + ele] = rww[k];
     }
+  }
+}
+
+/**
+ * Device kernel for the volume ratio J = det(I + H) at n nodes, with the
+ * 3x3 gradient of every node in h, h[a + 3*b + 9*node].
+ */
+template< typename T >
+__global__ void solid_volume_ratio_kernel(T * __restrict__ jv,
+                                          const T * __restrict__ h,
+                                          const int n) {
+
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int str = blockDim.x * gridDim.x;
+
+  for (int i = idx; i < n; i += str) {
+    T F[9];
+    T G[9];
+    jv[i] = solid_deformation<T>(h + 9*i, F, G);
+  }
+}
+
+/**
+ * Device kernels for the vectors of the linear solver of an incompressible
+ * solid: three displacement components of n values and a pressure of np
+ * values, np <= n, handled in one launch.
+ */
+
+/**
+ * Pointwise terms of the inner product of two vectors, with the
+ * multiplicities, in s (n values).
+ */
+template< typename T >
+__global__ void solid_mixed_dot_kernel(T * __restrict__ s,
+                                       const T * __restrict__ a1,
+                                       const T * __restrict__ a2,
+                                       const T * __restrict__ a3,
+                                       const T * __restrict__ ap,
+                                       const T * __restrict__ b1,
+                                       const T * __restrict__ b2,
+                                       const T * __restrict__ b3,
+                                       const T * __restrict__ bp,
+                                       const T * __restrict__ mult,
+                                       const T * __restrict__ multp,
+                                       const int n,
+                                       const int np) {
+
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int str = blockDim.x * gridDim.x;
+
+  for (int i = idx; i < n; i += str) {
+    T t = mult[i] * (a1[i] * b1[i] + a2[i] * b2[i] + a3[i] * b3[i]);
+    if (i < np) {
+      t += multp[i] * ap[i] * bp[i];
+    }
+    s[i] = t;
+  }
+}
+
+/**
+ * Lanczos step, v = a v + z + b vc.
+ */
+template< typename T >
+__global__ void solid_mixed_lanczos_kernel(T * __restrict__ v1,
+                                           T * __restrict__ v2,
+                                           T * __restrict__ v3,
+                                           T * __restrict__ vp,
+                                           const T * __restrict__ z1,
+                                           const T * __restrict__ z2,
+                                           const T * __restrict__ z3,
+                                           const T * __restrict__ zp,
+                                           const T * __restrict__ vc1,
+                                           const T * __restrict__ vc2,
+                                           const T * __restrict__ vc3,
+                                           const T * __restrict__ vcp,
+                                           const T a,
+                                           const T b,
+                                           const int n,
+                                           const int np) {
+
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int str = blockDim.x * gridDim.x;
+
+  for (int i = idx; i < n; i += str) {
+    v1[i] = a * v1[i] + z1[i] + b * vc1[i];
+    v2[i] = a * v2[i] + z2[i] + b * vc2[i];
+    v3[i] = a * v3[i] + z3[i] + b * vc3[i];
+    if (i < np) {
+      vp[i] = a * vp[i] + zp[i] + b * vcp[i];
+    }
+  }
+}
+
+/**
+ * Search direction w = (zc - a3 w - a2 wc) / a1, solution x = x + s w and
+ * scaling of the next Lanczos vector, z = t z.
+ */
+template< typename T >
+__global__ void solid_mixed_update_kernel(T * __restrict__ x1,
+                                          T * __restrict__ x2,
+                                          T * __restrict__ x3,
+                                          T * __restrict__ xp,
+                                          T * __restrict__ w1,
+                                          T * __restrict__ w2,
+                                          T * __restrict__ w3,
+                                          T * __restrict__ wp,
+                                          const T * __restrict__ wc1,
+                                          const T * __restrict__ wc2,
+                                          const T * __restrict__ wc3,
+                                          const T * __restrict__ wcp,
+                                          const T * __restrict__ zc1,
+                                          const T * __restrict__ zc2,
+                                          const T * __restrict__ zc3,
+                                          const T * __restrict__ zcp,
+                                          T * __restrict__ z1,
+                                          T * __restrict__ z2,
+                                          T * __restrict__ z3,
+                                          T * __restrict__ zp,
+                                          const T a1,
+                                          const T a2,
+                                          const T a3,
+                                          const T s,
+                                          const T t,
+                                          const int n,
+                                          const int np) {
+
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int str = blockDim.x * gridDim.x;
+
+  for (int i = idx; i < n; i += str) {
+    const T e1 = (zc1[i] - a3 * w1[i] - a2 * wc1[i]) / a1;
+    const T e2 = (zc2[i] - a3 * w2[i] - a2 * wc2[i]) / a1;
+    const T e3 = (zc3[i] - a3 * w3[i] - a2 * wc3[i]) / a1;
+    w1[i] = e1;
+    w2[i] = e2;
+    w3[i] = e3;
+    x1[i] += s * e1;
+    x2[i] += s * e2;
+    x3[i] += s * e3;
+    z1[i] *= t;
+    z2[i] *= t;
+    z3[i] *= t;
+    if (i < np) {
+      const T ep = (zcp[i] - a3 * wp[i] - a2 * wcp[i]) / a1;
+      wp[i] = ep;
+      xp[i] += s * ep;
+      zp[i] *= t;
+    }
+  }
+}
+
+/**
+ * Pressure preconditioner from its parts,
+ * z = (am binv r + al zl) omsk + sbi r.
+ */
+template< typename T >
+__global__ void solid_mixed_precon_kernel(T * __restrict__ z,
+                                          const T * __restrict__ r,
+                                          const T * __restrict__ zl,
+                                          const T * __restrict__ binv,
+                                          const T * __restrict__ omsk,
+                                          const T * __restrict__ sbi,
+                                          const T am,
+                                          const T al,
+                                          const int n) {
+
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const int str = blockDim.x * gridDim.x;
+
+  for (int i = idx; i < n; i += str) {
+    z[i] = (am * binv[i] * r[i] + al * zl[i]) * omsk[i] + sbi[i] * r[i];
   }
 }
 

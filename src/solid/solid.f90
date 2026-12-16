@@ -55,7 +55,8 @@ module solid
   use math, only : vlsc3, rzero, cfill, masked_gather_copy_0
   use field_math, only : field_rzero, field_copy, field_cmult, field_cmult2, &
        field_add2, field_add3, field_sub2, field_sub3, field_add2s1, &
-       field_add2s2, field_add3s2, field_addcol3, &
+       field_add2s2, field_add3s2, field_addcol3, field_addcol3s2, &
+       field_col3, field_invcol3, field_glmin, field_glmax, &
        field_masked_scatter_copy_0
   use utils, only : neko_error, nonlinear_index
   use vector, only : vector_t
@@ -76,7 +77,8 @@ module solid
        solid_internal_force_mixed, solid_tangent_apply_mixed
   use solid_mixed, only : solid_mixed_t, solid_mixed_vec_t
   use solid_operators_device, only : device_solid_internal_force, &
-       device_solid_viscous_force
+       device_solid_viscous_force, device_solid_internal_force_mixed, &
+       device_solid_tangent_apply_mixed, device_solid_volume_ratio
   use ax_solid, only : ax_solid_t
   use solid_pmg, only : solid_pmg_t
   implicit none
@@ -388,10 +390,6 @@ contains
           if (this%mat%law .ne. SOLID_MATERIAL_NEO_HOOKEAN) then
              call neko_error("solid: material.poisson_ratio 0.5 " // &
                   "(incompressible) needs the material type 'neo_hookean'")
-          end if
-          if (NEKO_BCKND_DEVICE .eq. 1) then
-             call neko_error('solid: material.poisson_ratio 0.5 ' // &
-                  '(incompressible) is not available on a device yet')
           end if
           this%mat%lambda = 0.0_rp
        else
@@ -1156,7 +1154,7 @@ contains
     ! Volume constraint of an incompressible material, tested with the
     ! pressure space: minus the integral of (J - 1) q
     if (this%mat%incompressible) then
-       call this%mix%from_nodes(this%mix%rc, this%mix%cq)
+       call this%mix%from_nodes(this%mix%rc, this%mix%cq%x)
     end if
   end subroutine solid_residual
 
@@ -1166,10 +1164,17 @@ contains
     class(solid_t), intent(inout) :: this
 
     if (this%mat%incompressible) then
-       call this%mix%to_nodes(this%mix%pq, this%mix%p)
-       call solid_internal_force_mixed(this%r(1)%x, this%r(2)%x, &
-            this%r(3)%x, this%mix%cq, this%H, this%dx%x, this%dy%x, &
-            this%dz%x, this%mix%pq, this%mat, this%coef)
+       call this%mix%to_nodes(this%mix%pq%x, this%mix%p)
+       if (NEKO_BCKND_DEVICE .eq. 1) then
+          call device_solid_internal_force_mixed(this%r(1)%x_d, &
+               this%r(2)%x_d, this%r(3)%x_d, this%mix%cq%x_d, this%H_d, &
+               this%dx%x_d, this%dy%x_d, this%dz%x_d, this%mix%pq%x_d, &
+               this%mat, this%coef)
+       else
+          call solid_internal_force_mixed(this%r(1)%x, this%r(2)%x, &
+               this%r(3)%x, this%mix%cq%x, this%H, this%dx%x, this%dy%x, &
+               this%dz%x, this%mix%pq%x, this%mat, this%coef)
+       end if
     else if (NEKO_BCKND_DEVICE .eq. 1) then
        call device_solid_internal_force(this%r(1)%x_d, this%r(2)%x_d, &
             this%r(3)%x_d, this%H_d, this%dx%x_d, this%dy%x_d, this%dz%x_d, &
@@ -1301,27 +1306,39 @@ contains
     class(solid_t), intent(inout) :: this
     type(solid_mixed_vec_t), intent(inout) :: y
     type(solid_mixed_vec_t), intent(inout) :: x
-    real(kind=rp) :: c
     integer :: n, i
 
     n = this%dm%size()
-    call this%mix%to_nodes(this%mix%qq, x%p)
-    call solid_tangent_apply_mixed(y%u(1)%x, y%u(2)%x, y%u(3)%x, &
-         this%mix%cq, x%u(1)%x, x%u(2)%x, x%u(3)%x, this%mix%qq, this%H, &
-         this%mix%pq, this%mat, this%coef, this%tangent%visc_coef)
+    call this%mix%to_nodes(this%mix%qq%x, x%p)
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       call device_solid_tangent_apply_mixed(y%u(1)%x_d, y%u(2)%x_d, &
+            y%u(3)%x_d, this%mix%cq%x_d, x%u(1)%x_d, x%u(2)%x_d, &
+            x%u(3)%x_d, this%mix%qq%x_d, this%H_d, this%mix%pq%x_d, &
+            this%mat, this%coef, this%tangent%visc_coef, &
+            this%tangent%mass_coef * this%mat%rho)
+    else
+       call solid_tangent_apply_mixed(y%u(1)%x, y%u(2)%x, y%u(3)%x, &
+            this%mix%cq%x, x%u(1)%x, x%u(2)%x, x%u(3)%x, this%mix%qq%x, &
+            this%H, this%mix%pq%x, this%mat, this%coef, &
+            this%tangent%visc_coef)
+       ! Mass term, which the device kernel adds itself
+       do i = 1, 3
+          call field_addcol3s2(y%u(i), this%rhoB, x%u(i), &
+               this%tangent%mass_coef, n)
+       end do
+    end if
 
-    c = this%tangent%mass_coef * this%mat%rho
-    do i = 1, 3
-       y%u(i)%x = y%u(i)%x + c * this%coef%B * x%u(i)%x
-       if (associated(this%tangent%bdry)) then
-          y%u(i)%x = y%u(i)%x + &
-               this%tangent%bdry_coef * this%tangent%bdry * x%u(i)%x
-       end if
-    end do
+    ! Robin term, whose diagonal tangent%bdry points to
+    if (associated(this%tangent%bdry)) then
+       do i = 1, 3
+          call field_addcol3s2(y%u(i), this%rob_diag, x%u(i), &
+               this%tangent%bdry_coef, n)
+       end do
+    end if
 
     call this%gs%op(y%u(1)%x, y%u(2)%x, y%u(3)%x, n, GS_OP_ADD)
     call this%bc_projector%apply(y%u(1)%x, y%u(2)%x, y%u(3)%x, n)
-    call this%mix%from_nodes(y%p, this%mix%cq)
+    call this%mix%from_nodes(y%p, this%mix%cq%x)
   end subroutine solid_mixed_apply
 
   !> Boundary block of the pressure preconditioner: the inverse of the
@@ -1331,35 +1348,28 @@ contains
   !! boundary nodes, at the current linearisation state.
   subroutine solid_mixed_boundary_block(this)
     class(solid_t), intent(inout), target :: this
-    integer :: c, i, m, n, ierr
-    real(kind=rp) :: smin
+    integer :: c, n, np
 
     n = this%dm%size()
+    np = this%mix%dm%size()
     associate (x => this%mr_v(1), y => this%mr_z(1), mix => this%mix)
       do c = 1, 3
          call field_rzero(x%u(c), n)
       end do
-      call field_rzero(x%p, mix%dm%size())
-      do i = 1, mix%bc_free%msk(0)
-         x%p%x(mix%bc_free%msk(i), 1, 1, 1) = 1.0_rp
-      end do
+      call field_copy(x%p, mix%msk, np)
       call this%mixed_apply(y, x)
       do c = 1, 3
          call this%pc(c)%pc%solve(x%u(c)%x, y%u(c)%x, n)
       end do
-      call field_rzero(x%p, mix%dm%size())
+      call field_rzero(x%p, np)
       call this%mixed_apply(y, x)
 
-      call field_rzero(mix%sbi, mix%dm%size())
-      smin = huge(0.0_rp)
-      do i = 1, mix%bc_free%msk(0)
-         m = mix%bc_free%msk(i)
-         smin = min(smin, y%p%x(m, 1, 1, 1))
-         mix%sbi%x(m, 1, 1, 1) = 1.0_rp / y%p%x(m, 1, 1, 1)
-      end do
-      call MPI_Allreduce(MPI_IN_PLACE, smin, 1, MPI_REAL_PRECISION, MPI_MIN, &
-           NEKO_COMM, ierr)
-      if (smin .le. 0.0_rp) then
+      ! The row sums at the boundary nodes and one elsewhere, so that the
+      ! inverse exists at every node
+      call field_col3(mix%work, y%p, mix%msk, np)
+      call field_add2(mix%work, mix%omsk, np)
+      call field_invcol3(mix%sbi, mix%msk, mix%work, np)
+      if (field_glmin(mix%work, np) .le. 0.0_rp) then
          call neko_error('solid: the lumped pressure Schur complement ' // &
               'on the traction boundaries is not positive')
       end if
@@ -1394,7 +1404,7 @@ contains
     integer, intent(out) :: iter
     real(kind=rp) :: gam, gam_old, gam_new, eta, eta0, delta
     real(kind=rp) :: s_old, s_cur, s_new, c_old, c_cur, c_new
-    real(kind=rp) :: a0, a1, a2, a3
+    real(kind=rp) :: a0, a1, a2, a3, scl
     integer :: n, np, c, ic, io
     character(len=LOG_SIZE) :: log_buf
 
@@ -1434,14 +1444,12 @@ contains
       c_old = 1.0_rp
       c_cur = 1.0_rp
 
+      call mix%scale(z(ic), 1.0_rp / gam)
       do iter = 1, this%ksp_max_iter
-         ! Lanczos step
-         call mix%scale(z(ic), 1.0_rp / gam)
+         ! Lanczos step, with the scaled vector z(ic)
          call this%mixed_apply(z(io), z(ic))
          delta = mix%dot(z(io), z(ic))
-         call mix%scale(v(io), -gam / gam_old)
-         call mix%axpy(v(io), z(io), 1.0_rp)
-         call mix%axpy(v(io), v(ic), -delta / gam)
+         call mix%lanczos(v(io), z(io), v(ic), -gam / gam_old, -delta / gam)
          call this%mixed_precon(z(io), v(io))
          gam_new = mix%dot(z(io), v(io))
          if (gam_new .lt. 0.0_rp) call neko_error('solid: minres, the ' // &
@@ -1456,15 +1464,13 @@ contains
          c_new = a0 / a1
          s_new = gam_new / a1
 
-         ! Search direction and update of the solution
-         call mix%scale(w(io), -a3)
-         call mix%axpy(w(io), z(ic), 1.0_rp)
-         call mix%axpy(w(io), w(ic), -a2)
-         call mix%scale(w(io), 1.0_rp / a1)
-         do c = 1, 3
-            call field_add2s2(this%dd(c), w(io)%u(c), c_new * eta, n)
-         end do
-         call field_add2s2(mix%dp, w(io)%p, c_new * eta, np)
+         ! Search direction, update of the solution and scaling of the next
+         ! Lanczos vector. With gam_new zero the solve has converged, eta
+         ! becomes zero below, and the next vector is not used.
+         scl = 0.0_rp
+         if (gam_new .gt. 0.0_rp) scl = 1.0_rp / gam_new
+         call mix%update(this%dd, mix%dp, w(io), w(ic), z(ic), z(io), &
+              a1, a2, a3, c_new * eta, scl)
          eta = -s_new * eta
 
          c = ic
@@ -2068,7 +2074,8 @@ contains
        ! The pressure, on its own space
        nglb = int(this%msh%glb_nelv, i8) * int(this%mix%Xp%lxyz, i8)
        offset = int(this%msh%offset_el, i8) * int(this%mix%Xp%lxyz, i8)
-       call payload%add_array('solid_p_n', this%mix%p%x, nglb, offset)
+       call payload%add_array('solid_p_n', this%mix%p%x, nglb, offset, &
+            device_ptr = this%mix%p%x_d)
     end if
     this%chkp_state(3) = real(this%time_scheme, kind=rp)
     call payload%add_array('solid_state', this%chkp_state, &
@@ -2108,6 +2115,9 @@ contains
           call this%s_n(c)%copy_from(HOST_TO_DEVICE, .true.)
        end do
     end if
+    if (this%mat%incompressible) then
+       call this%mix%p%copy_from(HOST_TO_DEVICE, .true.)
+    end if
 
     n = this%dm%size()
     call field_copy(this%dx, this%dx_n, n)
@@ -2141,6 +2151,14 @@ contains
             'a pressure')
     end if
     call this%mix%to_nodes(this%p_nodes%x, this%mix%p)
+    ! Device port: the mean pressure is formed on the host, with the
+    ! displacement gradient and the pressure copied from the device. It
+    ! is needed only when the solid file is written.
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       call this%p_nodes%copy_from(DEVICE_TO_HOST, .false.)
+       call device_memcpy(this%H_flat, this%H_d, 9 * this%dm%size(), &
+            DEVICE_TO_HOST, .true.)
+    end if
     do e = 1, this%msh%nelv
        do k = 1, this%Xh%lx
           do j = 1, this%Xh%lx
@@ -2152,15 +2170,24 @@ contains
           end do
        end do
     end do
+    call this%p_mean%copy_from(HOST_TO_DEVICE, .true.)
   end subroutine solid_output_pressure
 
   !> Smallest and largest volume ratio \f$ J = \det F \f$ of the trial
   !! state at the nodes.
-  !! @note Reads the displacement gradient on the host.
+  !! @note On a device the work field is overwritten.
   function solid_volume_ratio_range(this) result(jr)
-    class(solid_t), intent(in) :: this
+    class(solid_t), intent(inout) :: this
     real(kind=rp) :: jr(2), F(3, 3), det
     integer :: i, ierr
+
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       call device_solid_volume_ratio(this%work%x_d, this%H_d, &
+            this%dm%size())
+       jr(1) = field_glmin(this%work, this%dm%size())
+       jr(2) = field_glmax(this%work, this%dm%size())
+       return
+    end if
 
     jr = [huge(1.0_rp), -huge(1.0_rp)]
     do i = 1, this%dm%size()

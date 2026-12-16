@@ -54,7 +54,14 @@ module solid_mixed
   use fast3d, only : setup_intp
   use tensor, only : tnsr3d
   use math, only : vlsc3
-  use field_math, only : field_copy, field_add2s2, field_cmult, field_rzero
+  use field_math, only : field_copy, field_cmult, field_glsc3
+  use neko_config, only : NEKO_BCKND_DEVICE
+  use device, only : device_map, device_unmap, device_memcpy, HOST_TO_DEVICE
+  use device_math, only : device_glsum
+  use solid_operators_device, only : device_solid_mixed_dot, &
+       device_solid_mixed_lanczos, device_solid_mixed_update, &
+       device_solid_mixed_precon
+  use, intrinsic :: iso_c_binding, only : c_ptr, c_null_ptr
   use utils, only : neko_error
   use comm, only : NEKO_COMM, MPI_REAL_PRECISION
   use mpi_f08, only : MPI_Allreduce, MPI_IN_PLACE, MPI_SUM, MPI_INTEGER
@@ -78,15 +85,23 @@ module solid_mixed
      !> Interpolation from the pressure nodes to the displacement nodes in
      !! one direction, and its transpose.
      real(kind=rp), allocatable :: jh(:, :), jht(:, :)
+     type(c_ptr) :: jh_d = c_null_ptr
+     type(c_ptr) :: jht_d = c_null_ptr
      !> Trial pressure, constraint residual and Newton increment.
      type(field_t) :: p, rc, dp
      !> At the nodes of the displacement: trial pressure, a pressure
      !! increment and the pressure part of the residual or of the operator.
-     real(kind=rp), allocatable, dimension(:, :, :, :) :: pq, qq, cq
+     type(field_t) :: pq, qq, cq
      !> Boundaries of the solid that carry a traction. The preconditioner
      !! of the pressure block takes a zero pressure there.
      type(zero_dirichlet_t) :: bc_free
      type(bc_list_t) :: bclst
+     !> One at the pressure nodes of the traction boundaries and zero
+     !! elsewhere, and one minus it.
+     type(field_t) :: msk, omsk
+     !> Weight of the volume error, the inverse mass matrix with every
+     !! node counted once.
+     type(field_t) :: wvol
      !> Preconditioner of the Laplacian on the pressure space.
      class(pc_t), allocatable :: pc_lap
      !> Inverse of the lumped Schur complement at the pressure nodes of
@@ -109,7 +124,8 @@ module solid_mixed
      procedure, pass(this) :: volume_error => solid_mixed_volume_error
      procedure, pass(this) :: vec_init => solid_mixed_vec_init
      procedure, pass(this) :: dot => solid_mixed_dot
-     procedure, pass(this) :: axpy => solid_mixed_axpy
+     procedure, pass(this) :: lanczos => solid_mixed_lanczos
+     procedure, pass(this) :: update => solid_mixed_update
      procedure, pass(this) :: scale => solid_mixed_scale
   end type solid_mixed_t
 
@@ -145,6 +161,14 @@ contains
     allocate(this%jh(lx, lxp), this%jht(lxp, lx))
     call setup_intp(this%jh, this%jht, coef_u%Xh%zg(:, 1), &
          this%Xp%zg(:, 1), lx, lxp, 0)
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       call device_map(this%jh, this%jh_d, lx * lxp)
+       call device_map(this%jht, this%jht_d, lx * lxp)
+       call device_memcpy(this%jh, this%jh_d, lx * lxp, HOST_TO_DEVICE, &
+            .false.)
+       call device_memcpy(this%jht, this%jht_d, lx * lxp, HOST_TO_DEVICE, &
+            .true.)
+    end if
 
     call this%p%init(this%dm, 'solid_p')
     call this%rc%init(this%dm, 'solid_rc')
@@ -152,12 +176,15 @@ contains
     call this%work%init(this%dm, 'solid_p_work')
     call this%zl%init(this%dm, 'solid_p_zl')
     call this%sbi%init(this%dm, 'solid_p_sbi')
-    allocate(this%pq(lx, lx, lx, msh%nelv))
-    allocate(this%qq(lx, lx, lx, msh%nelv))
-    allocate(this%cq(lx, lx, lx, msh%nelv))
-    this%pq = 0.0_rp
-    this%qq = 0.0_rp
-    this%cq = 0.0_rp
+    call this%msk%init(this%dm, 'solid_p_msk')
+    call this%omsk%init(this%dm, 'solid_p_omsk')
+    call this%wvol%init(this%dm, 'solid_p_wvol')
+    call this%pq%init(coef_u%dof, 'solid_pq')
+    call this%qq%init(coef_u%dof, 'solid_qq')
+    call this%cq%init(coef_u%dof, 'solid_cq')
+
+    this%wvol%x = this%coef%Binv * this%coef%mult
+    call this%wvol%copy_from(HOST_TO_DEVICE, .true.)
 
     call this%bc_free%init_from_components(this%coef)
   end subroutine solid_mixed_init
@@ -170,10 +197,17 @@ contains
     class(solid_mixed_t), intent(inout), target :: this
     character(len=*), intent(in) :: pc_type
     type(json_file), intent(inout) :: pc_params
-    integer :: n_free, ierr
+    integer :: n_free, i, ierr
 
     call this%bc_free%finalize()
     n_free = this%bc_free%msk(0)
+    this%msk%x = 0.0_rp
+    do i = 1, n_free
+       this%msk%x(this%bc_free%msk(i), 1, 1, 1) = 1.0_rp
+    end do
+    this%omsk%x = 1.0_rp - this%msk%x
+    call this%msk%copy_from(HOST_TO_DEVICE, .false.)
+    call this%omsk%copy_from(HOST_TO_DEVICE, .true.)
     call MPI_Allreduce(MPI_IN_PLACE, n_free, 1, MPI_INTEGER, MPI_SUM, &
          NEKO_COMM, ierr)
     if (n_free .eq. 0) then
@@ -196,6 +230,9 @@ contains
        deallocate(this%pc_lap)
     end if
     call this%sbi%free()
+    call this%msk%free()
+    call this%omsk%free()
+    call this%wvol%free()
     call this%bclst%free()
     call this%bc_free%free()
     call this%p%free()
@@ -203,11 +240,17 @@ contains
     call this%dp%free()
     call this%work%free()
     call this%zl%free()
-    if (allocated(this%pq)) deallocate(this%pq)
-    if (allocated(this%qq)) deallocate(this%qq)
-    if (allocated(this%cq)) deallocate(this%cq)
-    if (allocated(this%jh)) deallocate(this%jh)
-    if (allocated(this%jht)) deallocate(this%jht)
+    call this%pq%free()
+    call this%qq%free()
+    call this%cq%free()
+    if (allocated(this%jh)) then
+       if (NEKO_BCKND_DEVICE .eq. 1) call device_unmap(this%jh, this%jh_d)
+       deallocate(this%jh)
+    end if
+    if (allocated(this%jht)) then
+       if (NEKO_BCKND_DEVICE .eq. 1) call device_unmap(this%jht, this%jht_d)
+       deallocate(this%jht)
+    end if
     call this%coef%free()
     call this%gs%free()
     call this%dm%free()
@@ -256,21 +299,28 @@ contains
     class(solid_mixed_t), intent(inout) :: this
     type(field_t), intent(inout) :: z
     type(field_t), intent(inout) :: r
-    integer :: n, i, m
+    integer :: n, i
 
     n = this%dm%size()
-    z%x = this%a_mass * this%coef%Binv * r%x
     if (this%a_lap .gt. 0.0_rp) then
        call field_copy(this%work, r, n)
        call this%bclst%apply_scalar(this%work%x, n)
        call this%pc_lap%solve(this%zl%x, this%work%x, n)
        call this%bclst%apply_scalar(this%zl%x, n)
-       call field_add2s2(z, this%zl, this%a_lap, n)
     end if
-    do i = 1, this%bc_free%msk(0)
-       m = this%bc_free%msk(i)
-       z%x(m, 1, 1, 1) = this%sbi%x(m, 1, 1, 1) * r%x(m, 1, 1, 1)
-    end do
+    ! The parts together in one pass. sbi is zero away from the traction
+    ! boundaries, and zl is zero as long as the Laplacian part is not used.
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       call device_solid_mixed_precon(z%x_d, r%x_d, this%zl%x_d, &
+            this%coef%Binv_d, this%omsk%x_d, this%sbi%x_d, this%a_mass, &
+            this%a_lap, n)
+    else
+       do concurrent (i = 1:n)
+          z%x(i,1,1,1) = (this%a_mass * this%coef%Binv(i,1,1,1) * &
+               r%x(i,1,1,1) + this%a_lap * this%zl%x(i,1,1,1)) * &
+               this%omsk%x(i,1,1,1) + this%sbi%x(i,1,1,1) * r%x(i,1,1,1)
+       end do
+    end if
   end subroutine solid_mixed_precon
 
   !> Root mean square of the volume change that the constraint residual
@@ -279,13 +329,9 @@ contains
     class(solid_mixed_t), intent(in) :: this
     type(field_t), intent(in) :: r
     real(kind=rp) :: res
-    integer :: n, ierr
 
-    n = this%dm%size()
-    res = sum(r%x**2 * this%coef%Binv * this%coef%mult)
-    call MPI_Allreduce(MPI_IN_PLACE, res, 1, MPI_REAL_PRECISION, MPI_SUM, &
-         NEKO_COMM, ierr)
-    res = sqrt(res / this%coef%volume)
+    res = sqrt(field_glsc3(r, r, this%wvol, this%dm%size()) / &
+         this%coef%volume)
   end function solid_mixed_volume_error
 
   !> Allocate a vector of displacement and pressure.
@@ -309,28 +355,91 @@ contains
 
     n = this%coef_u%dof%size()
     np = this%dm%size()
-    res = vlsc3(a%u(1)%x, b%u(1)%x, this%coef_u%mult, n) + &
-         vlsc3(a%u(2)%x, b%u(2)%x, this%coef_u%mult, n) + &
-         vlsc3(a%u(3)%x, b%u(3)%x, this%coef_u%mult, n) + &
-         vlsc3(a%p%x, b%p%x, this%coef%mult, np)
-    call MPI_Allreduce(MPI_IN_PLACE, res, 1, MPI_REAL_PRECISION, MPI_SUM, &
-         NEKO_COMM, ierr)
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       ! The terms of the four fields in one pass, then one reduction. cq
+       ! is free between two applications of the operator.
+       call device_solid_mixed_dot(this%cq%x_d, a%u(1)%x_d, a%u(2)%x_d, &
+            a%u(3)%x_d, a%p%x_d, b%u(1)%x_d, b%u(2)%x_d, b%u(3)%x_d, &
+            b%p%x_d, this%coef_u%mult_d, this%coef%mult_d, n, np)
+       res = device_glsum(this%cq%x_d, n)
+    else
+       res = vlsc3(a%u(1)%x, b%u(1)%x, this%coef_u%mult, n) + &
+            vlsc3(a%u(2)%x, b%u(2)%x, this%coef_u%mult, n) + &
+            vlsc3(a%u(3)%x, b%u(3)%x, this%coef_u%mult, n) + &
+            vlsc3(a%p%x, b%p%x, this%coef%mult, np)
+       call MPI_Allreduce(MPI_IN_PLACE, res, 1, MPI_REAL_PRECISION, &
+            MPI_SUM, NEKO_COMM, ierr)
+    end if
   end function solid_mixed_dot
 
-  !> y = y + alpha x.
-  subroutine solid_mixed_axpy(this, y, x, alpha)
+  !> Lanczos step of the linear solver, \f$ v = a v + z + b v_c \f$, on
+  !! displacement and pressure in one pass.
+  subroutine solid_mixed_lanczos(this, v, z, vc, a, b)
     class(solid_mixed_t), intent(in) :: this
-    type(solid_mixed_vec_t), intent(inout) :: y
-    type(solid_mixed_vec_t), intent(inout) :: x
-    real(kind=rp), intent(in) :: alpha
-    integer :: c, n
+    type(solid_mixed_vec_t), intent(inout) :: v
+    type(solid_mixed_vec_t), intent(in) :: z, vc
+    real(kind=rp), intent(in) :: a, b
+    integer :: n, np, c, i
 
     n = this%coef_u%dof%size()
-    do c = 1, 3
-       call field_add2s2(y%u(c), x%u(c), alpha, n)
-    end do
-    call field_add2s2(y%p, x%p, alpha, this%dm%size())
-  end subroutine solid_mixed_axpy
+    np = this%dm%size()
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       call device_solid_mixed_lanczos(v%u(1)%x_d, v%u(2)%x_d, v%u(3)%x_d, &
+            v%p%x_d, z%u(1)%x_d, z%u(2)%x_d, z%u(3)%x_d, z%p%x_d, &
+            vc%u(1)%x_d, vc%u(2)%x_d, vc%u(3)%x_d, vc%p%x_d, a, b, n, np)
+    else
+       do c = 1, 3
+          do concurrent (i = 1:n)
+             v%u(c)%x(i,1,1,1) = a * v%u(c)%x(i,1,1,1) + &
+                  z%u(c)%x(i,1,1,1) + b * vc%u(c)%x(i,1,1,1)
+          end do
+       end do
+       do concurrent (i = 1:np)
+          v%p%x(i,1,1,1) = a * v%p%x(i,1,1,1) + z%p%x(i,1,1,1) + &
+               b * vc%p%x(i,1,1,1)
+       end do
+    end if
+  end subroutine solid_mixed_lanczos
+
+  !> Search direction \f$ w = (z_c - a_3 w - a_2 w_c) / a_1 \f$, solution
+  !! \f$ x = x + s w \f$ and scaling of the next Lanczos vector,
+  !! \f$ z = t z \f$, on displacement and pressure in one pass.
+  !! @param xu, xp Displacement and pressure of the solution.
+  subroutine solid_mixed_update(this, xu, xp, w, wc, zc, z, a1, a2, a3, s, t)
+    class(solid_mixed_t), intent(in) :: this
+    type(field_t), intent(inout) :: xu(3)
+    type(field_t), intent(inout) :: xp
+    type(solid_mixed_vec_t), intent(inout) :: w, z
+    type(solid_mixed_vec_t), intent(in) :: wc, zc
+    real(kind=rp), intent(in) :: a1, a2, a3, s, t
+    integer :: n, np, c, i
+
+    n = this%coef_u%dof%size()
+    np = this%dm%size()
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       call device_solid_mixed_update(xu(1)%x_d, xu(2)%x_d, xu(3)%x_d, &
+            xp%x_d, w%u(1)%x_d, w%u(2)%x_d, w%u(3)%x_d, w%p%x_d, &
+            wc%u(1)%x_d, wc%u(2)%x_d, wc%u(3)%x_d, wc%p%x_d, &
+            zc%u(1)%x_d, zc%u(2)%x_d, zc%u(3)%x_d, zc%p%x_d, &
+            z%u(1)%x_d, z%u(2)%x_d, z%u(3)%x_d, z%p%x_d, &
+            a1, a2, a3, s, t, n, np)
+    else
+       do c = 1, 3
+          do concurrent (i = 1:n)
+             w%u(c)%x(i,1,1,1) = (zc%u(c)%x(i,1,1,1) - &
+                  a3 * w%u(c)%x(i,1,1,1) - a2 * wc%u(c)%x(i,1,1,1)) / a1
+             xu(c)%x(i,1,1,1) = xu(c)%x(i,1,1,1) + s * w%u(c)%x(i,1,1,1)
+             z%u(c)%x(i,1,1,1) = t * z%u(c)%x(i,1,1,1)
+          end do
+       end do
+       do concurrent (i = 1:np)
+          w%p%x(i,1,1,1) = (zc%p%x(i,1,1,1) - a3 * w%p%x(i,1,1,1) - &
+               a2 * wc%p%x(i,1,1,1)) / a1
+          xp%x(i,1,1,1) = xp%x(i,1,1,1) + s * w%p%x(i,1,1,1)
+          z%p%x(i,1,1,1) = t * z%p%x(i,1,1,1)
+       end do
+    end if
+  end subroutine solid_mixed_update
 
   !> x = alpha x.
   subroutine solid_mixed_scale(this, x, alpha)
