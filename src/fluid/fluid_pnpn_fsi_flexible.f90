@@ -398,6 +398,14 @@ contains
        write(log_buf, '(A)') 'Mesh extension                  : laplace'
     end if
     call neko_log%message(log_buf)
+    if (this%extension%equation .ne. ALE_EXT_EXPLICIT) then
+       if (this%extension%current_geometry) then
+          write(log_buf, '(A)') 'Mesh extension geometry         : current'
+       else
+          write(log_buf, '(A)') 'Mesh extension geometry         : undeformed'
+       end if
+       call neko_log%message(log_buf)
+    end if
     write(log_buf, '(A,A)') 'Output          : ', this%results_name
     call neko_log%message(log_buf)
     call neko_log%end_section()

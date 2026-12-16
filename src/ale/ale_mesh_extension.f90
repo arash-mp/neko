@@ -32,8 +32,8 @@
 !
 !
 !> Extension of an interface velocity field to the mesh velocity.
-!! @details Two equations are available, both on the current mesh with w
-!! given on the moving boundary and w = 0 on the fixed boundaries:
+!! @details Two equations are available, both with w given on the moving
+!! boundary and w = 0 on the fixed boundaries:
 !!
 !! - `laplace`: one equation per velocity component,
 !!   \f$ -\nabla \cdot (k \nabla w_i) = 0 \f$.
@@ -45,11 +45,19 @@
 !!   and the solver is the coupled conjugate gradient method.
 !!
 !! k is the mesh stiffness of the ALE manager, computed once on the
-!! undeformed mesh and carried by the nodes. The derivatives are taken on
-!! the mesh the time step starts from: `update_geometry` copies that
-!! geometry into the coefficients of the extension, which then stay fixed
-!! until the next call, so the extension is linear in the boundary
-!! velocity during the sub-iterations of a step.
+!! undeformed mesh and carried by the nodes. `ale.extension.geometry`
+!! selects the mesh the derivatives are taken on:
+!!
+!! - `current`: the mesh the time step starts from. `update_geometry`
+!!   copies that geometry into the coefficients of the extension, which
+!!   then stay fixed until the next call, so the extension is linear in the
+!!   boundary velocity during the sub-iterations of a step. The mesh
+!!   follows large rotations of the boundary better, but its position
+!!   depends on the history of the motion: under waves travelling along
+!!   the boundary the nodes drift.
+!! - `undeformed`: the mesh of the mesh file. The operator never changes,
+!!   so the mesh displacement is the extension of the boundary
+!!   displacement and no drift can build up.
 !!
 !! - `explicit`: no solve. Every node follows the rigid motion of the
 !!   nearest node of the moving boundary, blended to zero towards the
@@ -97,8 +105,11 @@ module ale_mesh_extension
      integer :: equation = ALE_EXT_LAPLACE
      !> The extension without a solve (`explicit`).
      type(ale_explicit_extension_t) :: explicit
-     !> Coefficients of the mesh at the last `update_geometry`, with
-     !! h1 = stiffness.
+     !> Derivatives on the mesh the time step starts from (.true.) or on
+     !! the undeformed mesh (.false.).
+     logical :: current_geometry = .true.
+     !> Coefficients of the mesh at the last `update_geometry`, or of the
+     !! undeformed mesh, with h1 = stiffness.
      type(coef_t) :: coef
      !> The Helmholtz operator for `laplace`, the full-stress Helmholtz
      !! operator for `elasticity`.
@@ -177,6 +188,7 @@ contains
     type(json_file), intent(inout) :: params
     type(json_file) :: solver_params, precon_params
     character(len=:), allocatable :: precon_type, equation, solver_type
+    character(len=:), allocatable :: geometry
     integer :: i, j, n
     integer(c_size_t) :: ptr_size
     type(c_ptr) :: ptr
@@ -212,6 +224,18 @@ contains
        call this%explicit%init(gs_h, ale%bc_moving, ale%bc_fixed, rotation)
        return
     end if
+
+    call json_get_or_default(params, 'ale.extension.geometry', geometry, &
+         'current')
+    select case (trim(geometry))
+    case ('current')
+       this%current_geometry = .true.
+    case ('undeformed')
+       this%current_geometry = .false.
+    case default
+       call neko_error("ale_mesh_extension: ale.extension.geometry must " // &
+            "be current or undeformed, got " // trim(geometry))
+    end select
 
     ! Own copy of the geometry, with the mesh stiffness of the undeformed
     ! mesh in h1
@@ -295,12 +319,14 @@ contains
   !> Take the geometry of the operator from the current mesh coordinates.
   !! Call it at the start of a time step, before the mesh is moved. The
   !! preconditioner and the spaces of previous corrections follow the new
-  !! operator.
+  !! operator. Does nothing if the operator is the one of the undeformed
+  !! mesh.
   subroutine ale_mesh_extension_update_geometry(this)
     class(ale_mesh_extension_t), intent(inout) :: this
     integer :: i, c, n, m_old
 
     if (this%equation .eq. ALE_EXT_EXPLICIT) return
+    if (.not. this%current_geometry) return
 
     n = this%coef%dof%size()
     call this%coef%recompute_metrics()
