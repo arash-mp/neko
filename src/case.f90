@@ -342,7 +342,7 @@ contains
     if (this%params%valid_path('case.solid')) then
        call json_get(this%params, 'case.solid', solid_params)
        allocate(this%solid)
-       call this%solid%init(solid_params, lx)
+       call this%solid%init(solid_params, lx, this%user, this%time)
     end if
     select type (fsi => this%fluid)
     type is (fluid_pnpn_fsi_flex_t)

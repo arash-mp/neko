@@ -81,6 +81,8 @@ module solid
        device_solid_tangent_apply_mixed, device_solid_volume_ratio
   use ax_solid, only : ax_solid_t
   use solid_pmg, only : solid_pmg_t
+  use user_intf, only : user_t
+  use time_state, only : time_state_t
   implicit none
   private
 
@@ -325,10 +327,14 @@ contains
   !> Read the mesh and the parameters and set up the solver.
   !! @param params The solid parameters, i.e. the `solid` block.
   !! @param lx Number of GLL points in each direction.
-  subroutine solid_init(this, params, lx)
+  !! @param user User routines; solid_mesh_setup may deform the solid mesh.
+  !! @param time The time state.
+  subroutine solid_init(this, params, lx, user, time)
     class(solid_t), intent(inout), target :: this
     type(json_file), intent(inout) :: params
     integer, intent(in) :: lx
+    type(user_t), intent(in) :: user
+    type(time_state_t), intent(in) :: time
     type(file_t) :: msh_file
     character(len=:), allocatable :: str, material
     character(len=LOG_SIZE) :: log_buf
@@ -349,6 +355,7 @@ contains
     if (this%msh%gdim .ne. 3) then
        call neko_error("solid: the mesh must be three-dimensional")
     end if
+    call user%solid_mesh_setup(this%msh, time)
 
     call this%Xh%init(GLL, lx, lx, lx)
     call this%dm%init(this%msh, this%Xh)

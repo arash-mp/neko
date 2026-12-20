@@ -301,6 +301,11 @@ module user_intf
      procedure(user_initial_conditions_intf), nopass, pointer :: &
           initial_conditions => null()
      procedure(user_mesh_setup_intf), nopass, pointer :: mesh_setup => null()
+     !> Deform the solid mesh (case.solid) right after it is read, before its
+     !! dofmap is built: set msh%apply_deform here. The solid is stress free in
+     !! the deformed shape.
+     procedure(user_mesh_setup_intf), nopass, pointer :: &
+          solid_mesh_setup => null()
      !> Set GLL wall-sampling indices for user-configured wall models.
      procedure(user_wall_sampling_gll_intf), nopass, pointer :: &
           wall_sampling_gll => null()
@@ -425,6 +430,14 @@ contains
        user_extended = .true.
        n = n + 1
        write(extensions(n), '(A)') '- Mesh setup'
+    end if
+
+    if (.not. associated(this%solid_mesh_setup)) then
+       this%solid_mesh_setup => dummy_user_mesh_setup
+    else
+       user_extended = .true.
+       n = n + 1
+       write(extensions(n), '(A)') '- Solid mesh setup'
     end if
 
     if (.not. associated(this%wall_sampling_gll)) then
