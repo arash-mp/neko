@@ -215,6 +215,13 @@ module solid
      !! per time step, at its first linear solve; the state and the mass
      !! coefficient change little or not at all within a step.
      logical :: pmg_track = .true.
+     !> Order of the start value of the first trial solve of a time step:
+     !! 0 the committed displacement, 1 with the committed velocity held
+     !! over the step, 2 with the velocity extrapolated linearly through the
+     !! last two committed steps, see solve_trial.
+     integer :: predictor_order
+     !> No trial solve was done since the last commit or restart.
+     logical :: predictor_pending = .false.
      character(len=:), allocatable :: pc_type
      type(json_file) :: pc_params
      !> Mass coefficient the preconditioner was built with.
@@ -594,6 +601,10 @@ contains
          this%newton_abs_tol, 1.0e-12_rp)
     call json_get_or_default(params, 'newton.relative_tolerance', &
          this%newton_rel_tol, 1.0e-8_rp)
+    call json_get(params, 'newton.predictor_order', this%predictor_order)
+    if (this%predictor_order .lt. 0 .or. this%predictor_order .gt. 2) then
+       call neko_error('solid: newton.predictor_order must be 0, 1 or 2')
+    end if
     call json_get_or_default(params, 'solver.forcing', str, 'constant')
     select case (str)
     case ('constant')
@@ -645,6 +656,10 @@ contains
        if (.not. this%mat%incompressible) then
           call neko_error("solid: time_scheme 'semi_implicit' needs " // &
                "material.poisson_ratio 0.5 (incompressible)")
+       end if
+       if (this%predictor_order .ne. 0) then
+          call neko_error("solid: time_scheme 'semi_implicit' has no " // &
+               "start value, set newton.predictor_order to 0")
        end if
        call json_get(params, 'semi_implicit.cfl', this%si_cfl)
        call json_get(params, 'semi_implicit.step_cfl', this%si_step_cfl)
@@ -788,6 +803,9 @@ contains
          'Newton          : max its: ', this%newton_max_iter, &
          '   abs. tol: ', this%newton_abs_tol, '   rel. tol: ', &
          this%newton_rel_tol
+    call neko_log%message(log_buf)
+    write(log_buf, '(A,I0)') '                  predictor order: ', &
+         this%predictor_order
     call neko_log%message(log_buf)
     if (this%forcing_ew) then
        write(log_buf, '(A,ES10.3,A,ES10.3)') &
@@ -2387,15 +2405,42 @@ contains
   end function solid_si_pdot
 
   !> Solve for the trial state at the new time level, starting from the
-  !! current trial displacement. The committed state is not changed.
+  !! current trial displacement. The first solve after a commit starts from
+  !! d = d_n + dt v_n + dt^2 / (2 dt_n) (v_n - v_{n-1}), cut after the term
+  !! of newton.predictor_order: the committed velocity, extrapolated
+  !! linearly through the last two steps (time step dt_n between them),
+  !! integrated over the step. The velocity difference stands for the
+  !! acceleration, since the acceleration of the trapezoidal Newmark scheme
+  !! alternates from step to step. The first two steps of a run have no
+  !! such difference and take order 1. The committed state is not changed.
   !! @param dt Time step.
   subroutine solid_solve_trial(this, dt)
     class(solid_t), intent(inout), target :: this
     real(kind=rp), intent(in) :: dt
+    real(kind=rp) :: c
+    integer :: n
 
     if (this%time_scheme .eq. SOLID_SEMI_IMPLICIT) then
        call this%semi_implicit_step(dt)
     else
+       if (this%predictor_pending) then
+          n = this%dm%size()
+          if (this%predictor_order .ge. 1) then
+             call field_add3s2(this%dx, this%dx_n, this%vx_n, 1.0_rp, dt, n)
+             call field_add3s2(this%dy, this%dy_n, this%vy_n, 1.0_rp, dt, n)
+             call field_add3s2(this%dz, this%dz_n, this%vz_n, 1.0_rp, dt, n)
+          end if
+          if (this%predictor_order .eq. 2 .and. this%n_commit .ge. 2) then
+             c = 0.5_rp * dt**2 / this%dt_prev
+             call field_add2s2(this%dx, this%vx_n, c, n)
+             call field_add2s2(this%dy, this%vy_n, c, n)
+             call field_add2s2(this%dz, this%vz_n, c, n)
+             call field_add2s2(this%dx, this%vx_nm, -c, n)
+             call field_add2s2(this%dy, this%vy_nm, -c, n)
+             call field_add2s2(this%dz, this%vz_nm, -c, n)
+          end if
+          this%predictor_pending = .false.
+       end if
        call this%newton(dt, .true., 1.0_rp)
     end if
   end subroutine solid_solve_trial
@@ -2670,6 +2715,7 @@ contains
     this%dt_prev = this%dt_trial
     this%n_commit = this%n_commit + 1
     this%pmg_track = .true.
+    this%predictor_pending = .true.
     if (this%time_scheme .eq. SOLID_GENALPHA) then
        do c = 1, 3
           call field_copy(this%s_n(c), this%s(c), n)
@@ -2839,6 +2885,7 @@ contains
     call field_copy(this%acx, this%acx_n, n)
     call field_copy(this%acy, this%acy_n, n)
     call field_copy(this%acz, this%acz_n, n)
+    this%predictor_pending = .true.
 
     ! Displacement gradient of this state, which the interface load of the
     ! next solve is formed with
