@@ -2070,7 +2070,14 @@ contains
        call this%set_extension_base(time)
     end if
 
-    if (this%robin) call this%robin_start(time)
+    t0 = MPI_Wtime()
+    t_mesh = 0.0_dp
+    t_fluid = 0.0_dp
+    t_solid = 0.0_dp
+    if (this%robin) then
+       call this%robin_start(time)
+       t_solid = MPI_Wtime() - t0
+    end if
 
     converged = .false.
     stagnated = .false.
@@ -2079,10 +2086,6 @@ contains
     res_target = 0.0_rp
     ncol = sum(this%iqn_step_cols(1:this%iqn_nsteps))
     rnorm = 0.0_rp
-    t0 = MPI_Wtime()
-    t_mesh = 0.0_dp
-    t_fluid = 0.0_dp
-    t_solid = 0.0_dp
 
     write(step_str, '(I12)') time%tstep
     step_str = adjustl(step_str)

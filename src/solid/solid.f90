@@ -2403,7 +2403,9 @@ contains
   !> Linear response of the trial state to an interface stress:
   !! K_T zl = F_interface(sig), with the tangent of the last trial solve
   !! (solve_trial must have been called in this time step), solved to the
-  !! relative tolerance of the Newton iteration. The load of the stress is
+  !! relative tolerance of the Newton iteration, starting from the response
+  !! zl of the last call (the tangent changes little from step to step and
+  !! the callers ask for the same stress). The load of the stress is
   !! kept in zf. The trial state and the interface load that is set are not
   !! changed.
   !! @param sig Stress at the interface facet nodes, as in
@@ -2423,18 +2425,30 @@ contains
     n = this%dm%size()
     ! The load of sig in zf, the load that was set back in fif
     do c = 1, 3
-       call field_copy(this%zl(c), this%fif(c), n)
+       call field_copy(this%cg_w(c), this%fif(c), n)
     end do
     call this%set_interface_stress(sig)
     do c = 1, 3
        call field_copy(this%zf(c), this%fif(c), n)
-       call field_copy(this%fif(c), this%zl(c), n)
+       call field_copy(this%fif(c), this%cg_w(c), n)
        call field_copy(this%r(c), this%zf(c), n)
-       call field_rzero(this%dd(c), n)
+       ! Start from the response of the last call
+       call field_copy(this%dd(c), this%zl(c), n)
     end do
     call this%gs%op(this%r(1)%x, this%r(2)%x, this%r(3)%x, n, GS_OP_ADD)
     call this%bc_projector%apply(this%r(1)%x, this%r(2)%x, this%r(3)%x, n)
+    ! The tolerance is relative to the load
     this%ksp_abs_tol = this%newton_rel_tol * this%norm(this%r)
+    call this%tangent%compute_vector(this%cg_w(1)%x, this%cg_w(2)%x, &
+         this%cg_w(3)%x, this%dd(1)%x, this%dd(2)%x, this%dd(3)%x, &
+         this%coef, this%msh, this%Xh)
+    call this%gs%op(this%cg_w(1)%x, this%cg_w(2)%x, this%cg_w(3)%x, n, &
+         GS_OP_ADD)
+    call this%bc_projector%apply(this%cg_w(1)%x, this%cg_w(2)%x, &
+         this%cg_w(3)%x, n)
+    do c = 1, 3
+       call field_sub2(this%r(c), this%cg_w(c), n)
+    end do
     if (this%pc_coupled) then
        call this%pmg%update(this%dx, this%dy, this%dz, this%pmg_track)
        this%pmg_track = .false.
