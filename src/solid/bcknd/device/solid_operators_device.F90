@@ -47,6 +47,8 @@ module solid_operators_device
   public :: device_solid_internal_force, device_solid_tangent_apply, &
        device_solid_viscous_force, device_solid_internal_force_mixed, &
        device_solid_tangent_apply_mixed, device_solid_volume_ratio, &
+       device_solid_pressure_force, device_solid_volume_rate, &
+       device_solid_volume_change, &
        device_solid_mixed_dot, device_solid_mixed_lanczos, &
        device_solid_mixed_update, device_solid_mixed_precon, &
        device_solid_cheby_start, device_solid_cheby_step
@@ -167,6 +169,39 @@ module solid_operators_device
        type(c_ptr), value :: j_d, h_d
        integer(c_int) :: n
      end subroutine hip_solid_volume_ratio
+
+     subroutine hip_solid_pressure_force(fu_d, fv_d, fw_d, q_d, h_d, &
+          dx_d, drdx_d, drdy_d, drdz_d, dsdx_d, dsdy_d, dsdz_d, &
+          dtdx_d, dtdy_d, dtdz_d, jacinv_d, w3_d, nelv, lx) &
+          bind(c, name = 'hip_solid_pressure_force')
+       use, intrinsic :: iso_c_binding, only : c_ptr, c_int
+       type(c_ptr), value :: fu_d, fv_d, fw_d, q_d, h_d
+       type(c_ptr), value :: dx_d, drdx_d, drdy_d, drdz_d, dsdx_d, dsdy_d
+       type(c_ptr), value :: dsdz_d, dtdx_d, dtdy_d, dtdz_d, jacinv_d, w3_d
+       integer(c_int) :: nelv, lx
+     end subroutine hip_solid_pressure_force
+
+     subroutine hip_solid_volume_rate(c_d, u_d, v_d, w_d, h_d, &
+          dx_d, drdx_d, drdy_d, drdz_d, dsdx_d, dsdy_d, dsdz_d, &
+          dtdx_d, dtdy_d, dtdz_d, jacinv_d, w3_d, nelv, lx) &
+          bind(c, name = 'hip_solid_volume_rate')
+       use, intrinsic :: iso_c_binding, only : c_ptr, c_int
+       type(c_ptr), value :: c_d, u_d, v_d, w_d, h_d
+       type(c_ptr), value :: dx_d, drdx_d, drdy_d, drdz_d, dsdx_d, dsdy_d
+       type(c_ptr), value :: dsdz_d, dtdx_d, dtdy_d, dtdz_d, jacinv_d, w3_d
+       integer(c_int) :: nelv, lx
+     end subroutine hip_solid_volume_rate
+
+     subroutine hip_solid_volume_change(c_d, h_d, u_d, v_d, w_d, &
+          dx_d, drdx_d, drdy_d, drdz_d, dsdx_d, dsdy_d, dsdz_d, &
+          dtdx_d, dtdy_d, dtdz_d, jacinv_d, w3_d, nelv, lx) &
+          bind(c, name = 'hip_solid_volume_change')
+       use, intrinsic :: iso_c_binding, only : c_ptr, c_int
+       type(c_ptr), value :: c_d, h_d, u_d, v_d, w_d
+       type(c_ptr), value :: dx_d, drdx_d, drdy_d, drdz_d, dsdx_d, dsdy_d
+       type(c_ptr), value :: dsdz_d, dtdx_d, dtdy_d, dtdz_d, jacinv_d, w3_d
+       integer(c_int) :: nelv, lx
+     end subroutine hip_solid_volume_change
   end interface
   interface
      subroutine hip_solid_cheby_start(z1_d, z2_d, z3_d, d1_d, d2_d, d3_d, &
@@ -311,6 +346,39 @@ module solid_operators_device
        type(c_ptr), value :: j_d, h_d
        integer(c_int) :: n
      end subroutine cuda_solid_volume_ratio
+
+     subroutine cuda_solid_pressure_force(fu_d, fv_d, fw_d, q_d, h_d, &
+          dx_d, drdx_d, drdy_d, drdz_d, dsdx_d, dsdy_d, dsdz_d, &
+          dtdx_d, dtdy_d, dtdz_d, jacinv_d, w3_d, nelv, lx) &
+          bind(c, name = 'cuda_solid_pressure_force')
+       use, intrinsic :: iso_c_binding, only : c_ptr, c_int
+       type(c_ptr), value :: fu_d, fv_d, fw_d, q_d, h_d
+       type(c_ptr), value :: dx_d, drdx_d, drdy_d, drdz_d, dsdx_d, dsdy_d
+       type(c_ptr), value :: dsdz_d, dtdx_d, dtdy_d, dtdz_d, jacinv_d, w3_d
+       integer(c_int) :: nelv, lx
+     end subroutine cuda_solid_pressure_force
+
+     subroutine cuda_solid_volume_rate(c_d, u_d, v_d, w_d, h_d, &
+          dx_d, drdx_d, drdy_d, drdz_d, dsdx_d, dsdy_d, dsdz_d, &
+          dtdx_d, dtdy_d, dtdz_d, jacinv_d, w3_d, nelv, lx) &
+          bind(c, name = 'cuda_solid_volume_rate')
+       use, intrinsic :: iso_c_binding, only : c_ptr, c_int
+       type(c_ptr), value :: c_d, u_d, v_d, w_d, h_d
+       type(c_ptr), value :: dx_d, drdx_d, drdy_d, drdz_d, dsdx_d, dsdy_d
+       type(c_ptr), value :: dsdz_d, dtdx_d, dtdy_d, dtdz_d, jacinv_d, w3_d
+       integer(c_int) :: nelv, lx
+     end subroutine cuda_solid_volume_rate
+
+     subroutine cuda_solid_volume_change(c_d, h_d, u_d, v_d, w_d, &
+          dx_d, drdx_d, drdy_d, drdz_d, dsdx_d, dsdy_d, dsdz_d, &
+          dtdx_d, dtdy_d, dtdz_d, jacinv_d, w3_d, nelv, lx) &
+          bind(c, name = 'cuda_solid_volume_change')
+       use, intrinsic :: iso_c_binding, only : c_ptr, c_int
+       type(c_ptr), value :: c_d, h_d, u_d, v_d, w_d
+       type(c_ptr), value :: dx_d, drdx_d, drdy_d, drdz_d, dsdx_d, dsdy_d
+       type(c_ptr), value :: dsdz_d, dtdx_d, dtdy_d, dtdz_d, jacinv_d, w3_d
+       integer(c_int) :: nelv, lx
+     end subroutine cuda_solid_volume_change
   end interface
 
   interface
@@ -549,6 +617,93 @@ contains
     call neko_error('solid: the device backend must be CUDA or HIP')
 #endif
   end subroutine device_solid_volume_ratio
+
+  !> Force of a pressure field on the displacement at a fixed geometry, see
+  !! `solid_pressure_force`.
+  !! @param fx_d, fy_d, fz_d Element-local (unassembled) force.
+  !! @param q_d Pressure at the nodes of the displacement.
+  !! @param h_d Displacement gradient of the geometry, (3, 3, node).
+  !! @param coef Coefficients of the reference configuration.
+  subroutine device_solid_pressure_force(fx_d, fy_d, fz_d, q_d, h_d, coef)
+    type(c_ptr), intent(in) :: fx_d, fy_d, fz_d, q_d, h_d
+    type(coef_t), intent(in) :: coef
+
+    if (coef%msh%nelv .eq. 0) return
+
+#ifdef HAVE_HIP
+    call hip_solid_pressure_force(fx_d, fy_d, fz_d, q_d, h_d, &
+         coef%Xh%dx_d, coef%drdx_d, coef%drdy_d, coef%drdz_d, &
+         coef%dsdx_d, coef%dsdy_d, coef%dsdz_d, &
+         coef%dtdx_d, coef%dtdy_d, coef%dtdz_d, &
+         coef%jacinv_d, coef%Xh%w3_d, coef%msh%nelv, coef%Xh%lx)
+#elif HAVE_CUDA
+    call cuda_solid_pressure_force(fx_d, fy_d, fz_d, q_d, h_d, &
+         coef%Xh%dx_d, coef%drdx_d, coef%drdy_d, coef%drdz_d, &
+         coef%dsdx_d, coef%dsdy_d, coef%dsdz_d, &
+         coef%dtdx_d, coef%dtdy_d, coef%dtdz_d, &
+         coef%jacinv_d, coef%Xh%w3_d, coef%msh%nelv, coef%Xh%lx)
+#else
+    call neko_error('solid: the device backend must be CUDA or HIP')
+#endif
+  end subroutine device_solid_pressure_force
+
+  !> Rate of the volume change of a velocity field at a fixed geometry, see
+  !! `solid_volume_rate`.
+  !! @param c_d The result at the nodes of the displacement.
+  !! @param u_d, v_d, w_d The velocity or displacement increment.
+  !! @param h_d Displacement gradient of the geometry, (3, 3, node).
+  !! @param coef Coefficients of the reference configuration.
+  subroutine device_solid_volume_rate(c_d, u_d, v_d, w_d, h_d, coef)
+    type(c_ptr), intent(in) :: c_d, u_d, v_d, w_d, h_d
+    type(coef_t), intent(in) :: coef
+
+    if (coef%msh%nelv .eq. 0) return
+
+#ifdef HAVE_HIP
+    call hip_solid_volume_rate(c_d, u_d, v_d, w_d, h_d, &
+         coef%Xh%dx_d, coef%drdx_d, coef%drdy_d, coef%drdz_d, &
+         coef%dsdx_d, coef%dsdy_d, coef%dsdz_d, &
+         coef%dtdx_d, coef%dtdy_d, coef%dtdz_d, &
+         coef%jacinv_d, coef%Xh%w3_d, coef%msh%nelv, coef%Xh%lx)
+#elif HAVE_CUDA
+    call cuda_solid_volume_rate(c_d, u_d, v_d, w_d, h_d, &
+         coef%Xh%dx_d, coef%drdx_d, coef%drdy_d, coef%drdz_d, &
+         coef%dsdx_d, coef%dsdy_d, coef%dsdz_d, &
+         coef%dtdx_d, coef%dtdy_d, coef%dtdz_d, &
+         coef%jacinv_d, coef%Xh%w3_d, coef%msh%nelv, coef%Xh%lx)
+#else
+    call neko_error('solid: the device backend must be CUDA or HIP')
+#endif
+  end subroutine device_solid_volume_rate
+
+  !> Volume change of a displacement field, see `solid_volume_change`. An
+  !! inverted element is not detected on a device.
+  !! @param c_d The volume change at the nodes of the displacement.
+  !! @param h_d Displacement gradient, (3, 3, node), updated.
+  !! @param u_d, v_d, w_d Displacement.
+  !! @param coef Coefficients of the reference configuration.
+  subroutine device_solid_volume_change(c_d, h_d, u_d, v_d, w_d, coef)
+    type(c_ptr), intent(in) :: c_d, h_d, u_d, v_d, w_d
+    type(coef_t), intent(in) :: coef
+
+    if (coef%msh%nelv .eq. 0) return
+
+#ifdef HAVE_HIP
+    call hip_solid_volume_change(c_d, h_d, u_d, v_d, w_d, &
+         coef%Xh%dx_d, coef%drdx_d, coef%drdy_d, coef%drdz_d, &
+         coef%dsdx_d, coef%dsdy_d, coef%dsdz_d, &
+         coef%dtdx_d, coef%dtdy_d, coef%dtdz_d, &
+         coef%jacinv_d, coef%Xh%w3_d, coef%msh%nelv, coef%Xh%lx)
+#elif HAVE_CUDA
+    call cuda_solid_volume_change(c_d, h_d, u_d, v_d, w_d, &
+         coef%Xh%dx_d, coef%drdx_d, coef%drdy_d, coef%drdz_d, &
+         coef%dsdx_d, coef%dsdy_d, coef%dsdz_d, &
+         coef%dtdx_d, coef%dtdy_d, coef%dtdz_d, &
+         coef%jacinv_d, coef%Xh%w3_d, coef%msh%nelv, coef%Xh%lx)
+#else
+    call neko_error('solid: the device backend must be CUDA or HIP')
+#endif
+  end subroutine device_solid_volume_change
 
   !> Pointwise terms of the inner product of two vectors of displacement
   !! (n values per component) and pressure (np values), with the

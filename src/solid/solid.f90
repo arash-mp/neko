@@ -36,6 +36,8 @@
 !! its own mesh. In time Newmark (constant average acceleration), BDF2 or
 !! generalized-alpha (Chung and Hulbert, 1993), and a Newton loop around a
 !! coupled CG solve in space. Runs on the CPU and on CUDA and HIP devices.
+!! An incompressible material also has the semi-implicit scheme: explicit
+!! central difference substeps with one pressure solve each.
 module solid
   use num_types, only : rp, dp, i8
   use json_module, only : json_file
@@ -52,11 +54,11 @@ module solid
   use bc_list, only : bc_list_t
   use vector_bc_projector, only : segregated_vector_bc_projector_t
   use precon, only : pc_t, precon_factory
-  use math, only : vlsc3, rzero, cfill, masked_gather_copy_0
+  use math, only : vlsc3, glsc3, rzero, cfill, masked_gather_copy_0, pi
   use field_math, only : field_rzero, field_copy, field_cmult, field_cmult2, &
        field_add2, field_add3, field_sub2, field_sub3, field_add2s1, &
        field_add2s2, field_add3s2, field_addcol3, field_addcol3s2, &
-       field_col3, field_invcol3, field_glmin, field_glmax, &
+       field_col2, field_col3, field_invcol3, field_glmin, field_glmax, &
        field_masked_scatter_copy_0
   use utils, only : neko_error, nonlinear_index
   use vector, only : vector_t
@@ -65,7 +67,7 @@ module solid
   use device, only : device_map, device_unmap, device_memcpy, &
        HOST_TO_DEVICE, DEVICE_TO_HOST
   use device_math, only : device_rzero, device_cmult, device_vdot3, &
-       device_glsc2, device_masked_gather_copy_0
+       device_glsc2, device_glsc3, device_masked_gather_copy_0
   use, intrinsic :: iso_c_binding, only : c_ptr, c_null_ptr, c_associated
   use comm, only : NEKO_COMM, pe_rank, MPI_REAL_PRECISION
   use mpi_f08, only : MPI_Allreduce, MPI_IN_PLACE, MPI_MIN, MPI_MAX, &
@@ -74,11 +76,14 @@ module solid
        SOLID_MATERIAL_STVK, SOLID_MATERIAL_NEO_HOOKEAN, &
        SOLID_MATERIAL_MOONEY_RIVLIN, solid_material_mean_pressure
   use solid_operators, only : solid_internal_force, solid_viscous_force, &
-       solid_internal_force_mixed, solid_tangent_apply_mixed
+       solid_internal_force_mixed, solid_tangent_apply_mixed, &
+       solid_volume_change, solid_pressure_force, solid_volume_rate
   use solid_mixed, only : solid_mixed_t, solid_mixed_vec_t
   use solid_operators_device, only : device_solid_internal_force, &
        device_solid_viscous_force, device_solid_internal_force_mixed, &
-       device_solid_tangent_apply_mixed, device_solid_volume_ratio
+       device_solid_tangent_apply_mixed, device_solid_volume_ratio, &
+       device_solid_pressure_force, device_solid_volume_rate, &
+       device_solid_volume_change
   use ax_solid, only : ax_solid_t
   use solid_pmg, only : solid_pmg_t
   use user_intf, only : user_t
@@ -90,6 +95,7 @@ module solid
   integer, parameter, public :: SOLID_NEWMARK = 1
   integer, parameter, public :: SOLID_BDF2 = 2
   integer, parameter, public :: SOLID_GENALPHA = 3
+  integer, parameter, public :: SOLID_SEMI_IMPLICIT = 4
 
   !> Holder of one scalar preconditioner.
   type :: solid_pc_t
@@ -114,7 +120,8 @@ module solid
      type(field_t) :: dx_n, dy_n, dz_n
      type(field_t) :: vx_n, vy_n, vz_n
      type(field_t) :: acx_n, acy_n, acz_n
-     !> Time scheme: SOLID_NEWMARK, SOLID_BDF2 or SOLID_GENALPHA.
+     !> Time scheme: SOLID_NEWMARK, SOLID_BDF2, SOLID_GENALPHA or
+     !! SOLID_SEMI_IMPLICIT.
      integer :: time_scheme = SOLID_NEWMARK
      !> Spectral radius at infinite frequency of the generalized-alpha
      !! scheme, 1 for no damping, 0 for the strongest.
@@ -268,6 +275,46 @@ module solid
      !! pressure unknown.
      type(field_t) :: p_mean, p_nodes
 
+     !> Semi-implicit scheme of an incompressible material, see
+     !! semi_implicit_step. The half-step velocity of the last substep is
+     !! kept in vx, vy, vz and their committed copies.
+     !> Target of the substep size over the stability limit, the largest
+     !! time step over half the shortest period of the solid that a
+     !! coupling scheme may take, and the number of power iterations per
+     !! time step that follow the two limits.
+     real(kind=rp) :: si_cfl = 0.0_rp
+     real(kind=rp) :: si_step_cfl = 0.0_rp
+     integer :: si_pow_iter = 0
+     !> Size of the last substep of the trial step and of the committed
+     !! step, zero before the first step. si_state is the committed one in
+     !! the form a checkpoint holds it.
+     real(kind=rp) :: si_dt = 0.0_rp
+     real(kind=rp) :: si_dt_n = 0.0_rp
+     real(kind=rp) :: si_state(1) = 0.0_rp
+     !> Committed pressure.
+     type(field_t) :: si_p_n
+     !> Interface load of the two last committed steps, element-local.
+     type(field_t) :: fif_n(3), fif_nm(3)
+     !> Inverse of the assembled mass matrix times the density.
+     type(field_t) :: si_minv
+     !> Vectors of the power iterations for the largest eigenvalues of
+     !! \f$ M^{-1} K \f$ and \f$ M^{-1} C_v \f$, the eigenvalues, and
+     !! what is still to do in this time step and in this run.
+     type(field_t) :: si_xk(3), si_xc(3)
+     real(kind=rp) :: si_lk = 0.0_rp
+     real(kind=rp) :: si_lc = 0.0_rp
+     logical :: si_estimate_pending = .true.
+     logical :: si_estimate_first = .true.
+     !> Work fields of the pressure CG solver.
+     type(field_t) :: si_r, si_z, si_d, si_w
+     !> Substeps of the last solve, their size over the stability limit,
+     !! the time step over half the shortest period of the solid, and the
+     !! weight of the interface load of the solve in its substeps.
+     integer :: last_substeps = 0
+     real(kind=rp) :: last_cfl = 0.0_rp
+     real(kind=rp) :: last_step_cfl = 0.0_rp
+     real(kind=rp) :: last_load_weight = 0.0_rp
+
      !> Number of load increments of a static solve.
      integer :: load_steps = 1
 
@@ -301,6 +348,20 @@ module solid
      procedure, pass(this) :: output_pressure => solid_output_pressure
      procedure, pass(this) :: volume_ratio_range => solid_volume_ratio_range
      procedure, pass(this), private :: newton => solid_newton
+     procedure, pass(this), private :: semi_implicit_step => &
+          solid_semi_implicit_step
+     procedure, pass(this), private :: si_substep => solid_si_substep
+     procedure, pass(this), private :: si_stability_estimate => &
+          solid_si_stability_estimate
+     procedure, pass(this), private :: si_power_iteration => &
+          solid_si_power_iteration
+     procedure, pass(this), private :: si_boundary_block => &
+          solid_si_boundary_block
+     procedure, pass(this), private :: si_schur_apply => &
+          solid_si_schur_apply
+     procedure, pass(this), private :: si_pressure_cg => &
+          solid_si_pressure_cg
+     procedure, pass(this), private :: si_pdot => solid_si_pdot
      procedure, pass(this), private :: residual => solid_residual
      procedure, pass(this), private :: internal_force => solid_internal_force_bcknd
      procedure, pass(this), private :: bdf_derivative => solid_bdf_derivative
@@ -576,6 +637,42 @@ contains
           call this%s(c)%init(this%dm, 'solid_s')
           call this%s_n(c)%init(this%dm, 'solid_s_n')
        end do
+    case ('semi_implicit')
+       this%time_scheme = SOLID_SEMI_IMPLICIT
+       if (.not. this%mat%incompressible) then
+          call neko_error("solid: time_scheme 'semi_implicit' needs " // &
+               "material.poisson_ratio 0.5 (incompressible)")
+       end if
+       call json_get(params, 'semi_implicit.cfl', this%si_cfl)
+       call json_get(params, 'semi_implicit.step_cfl', this%si_step_cfl)
+       call json_get(params, 'semi_implicit.stability_iterations', &
+            this%si_pow_iter)
+       if (this%si_cfl .le. 0.0_rp .or. this%si_cfl .gt. 1.0_rp) then
+          call neko_error('solid: semi_implicit.cfl must be above 0 ' // &
+               'and at most 1')
+       end if
+       if (this%si_step_cfl .le. 0.0_rp .or. this%si_step_cfl .gt. 1.0_rp) then
+          call neko_error('solid: semi_implicit.step_cfl must be above 0 ' // &
+               'and at most 1')
+       end if
+       if (this%si_pow_iter .lt. 1) then
+          call neko_error('solid: semi_implicit.stability_iterations ' // &
+               'must be at least 1')
+       end if
+       do c = 1, 3
+          call this%fif_n(c)%init(this%dm, 'solid_fif_n')
+          call this%fif_nm(c)%init(this%dm, 'solid_fif_nm')
+          call this%si_xk(c)%init(this%dm, 'solid_si_xk')
+          call this%si_xc(c)%init(this%dm, 'solid_si_xc')
+       end do
+       call this%si_minv%init(this%dm, 'solid_si_minv')
+       this%si_minv%x = this%coef%Binv / this%mat%rho
+       call this%si_minv%copy_from(HOST_TO_DEVICE, .true.)
+       call this%si_p_n%init(this%mix%dm, 'solid_si_p_n')
+       call this%si_r%init(this%mix%dm, 'solid_si_r')
+       call this%si_z%init(this%mix%dm, 'solid_si_z')
+       call this%si_d%init(this%mix%dm, 'solid_si_d')
+       call this%si_w%init(this%mix%dm, 'solid_si_w')
     case default
        call neko_error('solid: unknown time_scheme ' // trim(str))
     end select
@@ -659,11 +756,19 @@ contains
     if (this%time_scheme .eq. SOLID_GENALPHA) then
        write(log_buf, '(A,A,A,F5.3)') 'Time scheme     : ', trim(str), &
             '   rho_infinity: ', this%rho_inf
+    else if (this%time_scheme .eq. SOLID_SEMI_IMPLICIT) then
+       write(log_buf, '(A,A,A,F5.3,A,F5.3,A,I0)') 'Time scheme     : ', &
+            trim(str), '  cfl: ', this%si_cfl, '  step cfl: ', &
+            this%si_step_cfl, '  stab. its: ', this%si_pow_iter
     else
        write(log_buf, '(A,A)') 'Time scheme     : ', trim(str)
     end if
     call neko_log%message(log_buf)
-    if (this%mat%incompressible) then
+    if (this%time_scheme .eq. SOLID_SEMI_IMPLICIT) then
+       write(log_buf, '(A,A)') &
+            'Linear solver   : cg on the pressure   preconditioner: ', &
+            trim(this%pc_p_type)
+    else if (this%mat%incompressible) then
        write(log_buf, '(A,A,A,A)') &
             'Linear solver   : minres   preconditioner: ', &
             trim(this%pc_type), '   pressure: ', trim(this%pc_p_type)
@@ -1812,6 +1917,472 @@ contains
     end subroutine genalpha_kinematics
   end subroutine solid_newton
 
+  !> One time step of the semi-implicit scheme of an incompressible
+  !! material, from the committed state to the trial state.
+  !! @details The scheme of Kadapa (Acta Mech. 232, 2021) in its undamped
+  !! member, the central difference scheme, written with the velocity at
+  !! the half steps: the shear and viscous forces are explicit, and one
+  !! symmetric positive definite pressure solve per substep puts the new
+  !! displacement on the constraint J = 1, see si_substep.
+  !!
+  !! The time step is divided into the smallest number of equal substeps
+  !! that are not longer than `semi_implicit.cfl` times the stability
+  !! limit \f$ (-\lambda_C + \sqrt{\lambda_C^2 + 4 \lambda_K}) /
+  !! \lambda_K \f$, with the largest eigenvalues of \f$ M^{-1} K \f$ and
+  !! \f$ M^{-1} C_v \f$ of the committed state, see si_stability_estimate.
+  !!
+  !! The interface load is the same in all substeps. It is the load at
+  !! the mean time of the substep forces, \f$ t_n + \tau \Delta t \f$ with
+  !! \f$ \tau = (n_s - 1) / (2 n_s) \f$ for \f$ n_s \f$ substeps, on the
+  !! straight line that fits the load of this solve and the loads of the
+  !! two last committed steps in the least-squares sense: the load of this
+  !! solve has the weight \f$ \theta = 1/3 + \tau / 2 \f$, and the two
+  !! other weights make the rule exact for a load that is linear in time.
+  !! With the added mass of a fluid on the interface, the rule needs
+  !! \f$ \theta > (1 + 2 \tau) / 4 \f$ to be stable; this one is 1/12
+  !! above for every number of substeps. The first two steps of a run use
+  !! the load of the solve alone.
+  !!
+  !! Because the load changes once per time step, a mode of the solid that
+  !! passes half a period in a time step is driven in resonance through the
+  !! added mass of a fluid, with any number of substeps. `last_step_cfl`
+  !! is the time step over half the shortest period,
+  !! \f$ \Delta t \sqrt{\lambda_K} / \pi \f$, which the coupling scheme
+  !! checks against `semi_implicit.step_cfl`.
+  !! @param dt Time step.
+  subroutine solid_semi_implicit_step(this, dt)
+    class(solid_t), intent(inout), target :: this
+    real(kind=rp), intent(in) :: dt
+    real(kind=rp) :: dt_crit, dts, dt_old, tau, theta, w_n, w_nm, b(0:2)
+    integer :: n, c, k, nsub
+
+    if (this%robin) then
+       call neko_error("solid: the Robin interface term is not " // &
+            "available with time_scheme 'semi_implicit'")
+    end if
+    n = this%dm%size()
+    this%dt_trial = dt
+
+    ! Every solve of a time step starts from the committed state
+    call field_copy(this%dx, this%dx_n, n)
+    call field_copy(this%dy, this%dy_n, n)
+    call field_copy(this%dz, this%dz_n, n)
+    call field_copy(this%vx, this%vx_n, n)
+    call field_copy(this%vy, this%vy_n, n)
+    call field_copy(this%vz, this%vz_n, n)
+    call field_copy(this%mix%p, this%si_p_n, this%mix%dm%size())
+
+    ! Stability limit and boundary block of the pressure preconditioner,
+    ! once per time step with the displacement gradient of the committed
+    ! state
+    if (this%si_estimate_pending) then
+       call this%internal_force()
+       call this%si_stability_estimate()
+       call this%si_boundary_block()
+       this%si_estimate_pending = .false.
+    end if
+    dt_crit = (-this%si_lc + sqrt(this%si_lc**2 + 4.0_rp * this%si_lk)) / &
+         this%si_lk
+    nsub = ceiling(dt / (this%si_cfl * dt_crit))
+    dts = dt / real(nsub, kind=rp)
+
+    do c = 1, 3
+       call field_add3(this%fext(c), this%fdead(c), this%fif(c), n)
+    end do
+    theta = 1.0_rp
+    if (this%n_commit .ge. 2) then
+       tau = real(nsub - 1, kind=rp) / real(2 * nsub, kind=rp)
+       theta = 1.0_rp / 3.0_rp + 0.5_rp * tau
+       w_nm = (theta - tau) * dt / this%dt_prev
+       w_n = 1.0_rp - theta - w_nm
+       do c = 1, 3
+          call field_add2s2(this%fext(c), this%fif(c), theta - 1.0_rp, n)
+          call field_add2s2(this%fext(c), this%fif_n(c), w_n, n)
+          call field_add2s2(this%fext(c), this%fif_nm(c), w_nm, n)
+       end do
+    end if
+
+    this%last_newton_iter = 0
+    this%last_ksp_iter = 0
+    dt_old = this%si_dt_n
+    do k = 1, nsub
+       call this%si_substep(dts, dt_old)
+       dt_old = dts
+    end do
+    this%si_dt = dts
+    this%last_substeps = nsub
+    this%last_cfl = dts / dt_crit
+    this%last_step_cfl = sqrt(this%si_lk) * dt / pi
+    this%last_load_weight = theta
+
+    ! Velocity handed to the fluid
+    b = this%bdf_coeffs(dt)
+    call this%bdf_derivative(this%vfx, this%dx, this%dx_n, this%dx_nm, b, dt)
+    call this%bdf_derivative(this%vfy, this%dy, this%dy_n, this%dy_nm, b, dt)
+    call this%bdf_derivative(this%vfz, this%dz, this%dz_n, this%dz_nm, b, dt)
+  end subroutine solid_semi_implicit_step
+
+  !> One substep of the semi-implicit scheme on the trial state.
+  !! @details With the displacement \f$ d_n \f$, the pressure p and the
+  !! velocity \f$ v_{n-1/2} \f$ of the last half step:
+  !! \f[ v_{n+1/2} = v_{n-1/2} + \frac{\Delta t_{old} + \Delta t}{2} M^{-1}
+  !! \left( f_{ext} - f_{shear}(d_n) - f_{visc}(d_n, v_{n-1/2})
+  !! + B(d_n)^T p \right), \quad d^* = d_n + \Delta t \, v_{n+1/2} \f]
+  !! and then the pressure correction
+  !! \f[ B M^{-1} B^T \delta p = -\frac{C(d^*)}{\Delta t (\Delta t_{old}
+  !! + \Delta t) / 2} \f]
+  !! with the weak volume change C and its derivative B at the displacement
+  !! it corrects; p, v and d take \f$ \delta p \f$ and the force
+  !! \f$ B^T \delta p \f$. The correction is repeated until the root mean
+  !! square volume change is below `newton.volume_tolerance`, and each
+  !! pressure solve runs to a tenth of it.
+  !! The viscous force uses the velocity of the last half step: with a
+  !! velocity extrapolated to the full step the scheme is not stable.
+  !! @param dt Size of the substep.
+  !! @param dt_old Size of the substep before it, zero in the first step.
+  subroutine solid_si_substep(this, dt, dt_old)
+    class(solid_t), intent(inout), target :: this
+    real(kind=rp), intent(in) :: dt, dt_old
+    real(kind=rp) :: hv, verr
+    integer :: n, np, c, it, iter
+    logical :: converged
+    character(len=LOG_SIZE) :: log_buf
+
+    n = this%dm%size()
+    np = this%mix%dm%size()
+    hv = 0.5_rp * (dt_old + dt)
+
+    ! Internal force with the pressure, viscous force, load
+    call this%internal_force()
+    if (this%mat%visc .gt. 0.0_rp) then
+       if (NEKO_BCKND_DEVICE .eq. 1) then
+          call device_solid_viscous_force(this%r(1)%x_d, this%r(2)%x_d, &
+               this%r(3)%x_d, this%vx%x_d, this%vy%x_d, this%vz%x_d, &
+               this%H_d, this%mat, this%coef)
+       else
+          call solid_viscous_force(this%r(1)%x, this%r(2)%x, this%r(3)%x, &
+               this%vx%x, this%vy%x, this%vz%x, this%H, this%mat, this%coef)
+       end if
+    end if
+    do c = 1, 3
+       call field_cmult(this%r(c), -1.0_rp, n)
+       call field_add2(this%r(c), this%fext(c), n)
+    end do
+    call this%gs%op(this%r(1)%x, this%r(2)%x, this%r(3)%x, n, GS_OP_ADD)
+    call this%bc_projector%apply(this%r(1)%x, this%r(2)%x, this%r(3)%x, n)
+
+    call field_addcol3s2(this%vx, this%r(1), this%si_minv, hv, n)
+    call field_addcol3s2(this%vy, this%r(2), this%si_minv, hv, n)
+    call field_addcol3s2(this%vz, this%r(3), this%si_minv, hv, n)
+    call field_add2s2(this%dx, this%vx, dt, n)
+    call field_add2s2(this%dy, this%vy, dt, n)
+    call field_add2s2(this%dz, this%vz, dt, n)
+
+    ! Pressure correction
+    converged = .false.
+    do it = 0, this%newton_max_iter
+       if (NEKO_BCKND_DEVICE .eq. 1) then
+          call device_solid_volume_change(this%mix%cq%x_d, this%H_d, &
+               this%dx%x_d, this%dy%x_d, this%dz%x_d, this%coef)
+       else
+          call solid_volume_change(this%mix%cq%x, this%H, this%dx%x, &
+               this%dy%x, this%dz%x, this%coef)
+       end if
+       call this%mix%from_nodes(this%mix%rc, this%mix%cq%x)
+       verr = this%mix%volume_error(this%mix%rc)
+       if (verr .le. this%vol_tol) then
+          converged = .true.
+          exit
+       end if
+       if (it .eq. this%newton_max_iter) exit
+
+       call field_cmult(this%mix%rc, -1.0_rp / (dt * hv), np)
+       call this%si_pressure_cg(0.1_rp * this%vol_tol / (dt * hv), iter)
+       this%last_ksp_iter = this%last_ksp_iter + iter
+       call field_add2(this%mix%p, this%mix%dp, np)
+
+       call this%mix%to_nodes(this%mix%qq%x, this%mix%dp)
+       if (NEKO_BCKND_DEVICE .eq. 1) then
+          call device_solid_pressure_force(this%dd(1)%x_d, this%dd(2)%x_d, &
+               this%dd(3)%x_d, this%mix%qq%x_d, this%H_d, this%coef)
+       else
+          call solid_pressure_force(this%dd(1)%x, this%dd(2)%x, &
+               this%dd(3)%x, this%mix%qq%x, this%H, this%coef)
+       end if
+       call this%gs%op(this%dd(1)%x, this%dd(2)%x, this%dd(3)%x, n, &
+            GS_OP_ADD)
+       call this%bc_projector%apply(this%dd(1)%x, this%dd(2)%x, &
+            this%dd(3)%x, n)
+       call field_addcol3s2(this%vx, this%dd(1), this%si_minv, hv, n)
+       call field_addcol3s2(this%vy, this%dd(2), this%si_minv, hv, n)
+       call field_addcol3s2(this%vz, this%dd(3), this%si_minv, hv, n)
+       call field_addcol3s2(this%dx, this%dd(1), this%si_minv, dt * hv, n)
+       call field_addcol3s2(this%dy, this%dd(2), this%si_minv, dt * hv, n)
+       call field_addcol3s2(this%dz, this%dd(3), this%si_minv, dt * hv, n)
+    end do
+    if (.not. converged) then
+       write(log_buf, '(A,ES10.3)') 'solid: semi-implicit volume ' // &
+            'correction not converged, volume ', verr
+       call neko_error(trim(log_buf))
+    end if
+    this%last_newton_iter = this%last_newton_iter + it
+    this%last_vol_res = verr
+  end subroutine solid_si_substep
+
+  !> Largest eigenvalues of \f$ M^{-1} K \f$ and \f$ M^{-1} C_v \f$ for
+  !! the stability limit of the semi-implicit scheme: K is the tangent of
+  !! the internal force at fixed pressure and \f$ C_v \f$ the viscous
+  !! operator, both at the state of the stored displacement gradient and
+  !! pressure (internal_force must have been called).
+  !! @details Power iterations that continue from the vectors of the last
+  !! call, so the estimate follows the deformation with a few iterations
+  !! per time step. The first call of a run starts from a vector without
+  !! structure and iterates until the eigenvalue has settled.
+  subroutine solid_si_stability_estimate(this)
+    class(solid_t), intent(inout), target :: this
+    real(kind=rp) :: xmx
+    integer :: n, c
+
+    n = this%dm%size()
+    if (this%si_estimate_first) then
+       ! Start vector: a hash of the coordinates, the same on any number
+       ! of ranks, made continuous and scaled to a unit mass norm.
+       ! Device port: set on the host once per run, then copied.
+       associate (x => this%dm%x%x, y => this%dm%y%x, z => this%dm%z%x, &
+            w => this%cg_w)
+         this%si_xk(1)%x = this%coef%mult * sin(1.0e4_rp * &
+              sin(12.9898_rp * x + 78.233_rp * y + 37.719_rp * z))
+         this%si_xk(2)%x = this%coef%mult * sin(1.0e4_rp * &
+              sin(39.3468_rp * x + 11.135_rp * y + 83.155_rp * z))
+         this%si_xk(3)%x = this%coef%mult * sin(1.0e4_rp * &
+              sin(73.156_rp * x + 52.235_rp * y + 9.151_rp * z))
+         do c = 1, 3
+            call this%si_xk(c)%copy_from(HOST_TO_DEVICE, c .eq. 3)
+         end do
+         call this%gs%op(this%si_xk(1)%x, this%si_xk(2)%x, &
+              this%si_xk(3)%x, n, GS_OP_ADD)
+         call this%bc_projector%apply(this%si_xk(1)%x, this%si_xk(2)%x, &
+              this%si_xk(3)%x, n)
+         do c = 1, 3
+            call field_invcol3(w(c), this%si_xk(c), this%si_minv, n)
+         end do
+         xmx = this%proj_dot(this%si_xk, w)
+         do c = 1, 3
+            call field_cmult(this%si_xk(c), 1.0_rp / sqrt(xmx), n)
+            call field_copy(this%si_xc(c), this%si_xk(c), n)
+         end do
+       end associate
+    end if
+
+    call this%si_power_iteration(this%si_lk, this%si_xk, .false.)
+    this%si_lc = 0.0_rp
+    if (this%mat%visc .gt. 0.0_rp) then
+       call this%si_power_iteration(this%si_lc, this%si_xc, .true.)
+    end if
+    this%si_estimate_first = .false.
+  end subroutine solid_si_stability_estimate
+
+  !> Power iterations for the largest eigenvalue of \f$ M^{-1} K \f$ or
+  !! \f$ M^{-1} C_v \f$: `semi_implicit.stability_iterations` of them, or
+  !! in the first estimate of a run as many as it takes for the eigenvalue
+  !! to change by less than one percent in an iteration.
+  !! @param lambda The eigenvalue, the Rayleigh quotient of the vector
+  !! before the last iteration.
+  !! @param x The vector, of unit mass norm, updated.
+  !! @param viscous Take the viscous operator instead of the tangent.
+  subroutine solid_si_power_iteration(this, lambda, x, viscous)
+    class(solid_t), intent(inout), target :: this
+    real(kind=rp), intent(out) :: lambda
+    type(field_t), intent(inout) :: x(3)
+    logical, intent(in) :: viscous
+    real(kind=rp), parameter :: first_tol = 1.0e-2_rp
+    real(kind=rp) :: lambda_old, ymy
+    integer :: n, c, k, max_iter
+    logical :: settled
+
+    n = this%dm%size()
+    max_iter = this%si_pow_iter
+    if (this%si_estimate_first) max_iter = this%ksp_max_iter
+    settled = .not. this%si_estimate_first
+    lambda = 0.0_rp
+    call field_rzero(this%mix%qq, n)
+    associate (y => this%cg_w)
+      do k = 1, max_iter
+         lambda_old = lambda
+         if (viscous) then
+            do c = 1, 3
+               call field_rzero(y(c), n)
+            end do
+            if (NEKO_BCKND_DEVICE .eq. 1) then
+               call device_solid_viscous_force(y(1)%x_d, y(2)%x_d, &
+                    y(3)%x_d, x(1)%x_d, x(2)%x_d, x(3)%x_d, this%H_d, &
+                    this%mat, this%coef)
+            else
+               call solid_viscous_force(y(1)%x, y(2)%x, y(3)%x, x(1)%x, &
+                    x(2)%x, x(3)%x, this%H, this%mat, this%coef)
+            end if
+         else if (NEKO_BCKND_DEVICE .eq. 1) then
+            call device_solid_tangent_apply_mixed(y(1)%x_d, y(2)%x_d, &
+                 y(3)%x_d, this%mix%cq%x_d, x(1)%x_d, x(2)%x_d, x(3)%x_d, &
+                 this%mix%qq%x_d, this%H_d, this%mix%pq%x_d, this%mat, &
+                 this%coef, 0.0_rp, 0.0_rp)
+         else
+            call solid_tangent_apply_mixed(y(1)%x, y(2)%x, y(3)%x, &
+                 this%mix%cq%x, x(1)%x, x(2)%x, x(3)%x, this%mix%qq%x, &
+                 this%H, this%mix%pq%x, this%mat, this%coef, 0.0_rp)
+         end if
+         call this%gs%op(y(1)%x, y(2)%x, y(3)%x, n, GS_OP_ADD)
+         call this%bc_projector%apply(y(1)%x, y(2)%x, y(3)%x, n)
+         lambda = this%proj_dot(x, y)
+         if (lambda .le. 0.0_rp) then
+            call neko_error('solid: the stability estimate of the ' // &
+                 'semi-implicit scheme is not positive')
+         end if
+         ! x = M^-1 y, scaled to a unit mass norm
+         do c = 1, 3
+            call field_col3(x(c), y(c), this%si_minv, n)
+         end do
+         ymy = this%proj_dot(x, y)
+         do c = 1, 3
+            call field_cmult(x(c), 1.0_rp / sqrt(ymy), n)
+         end do
+         if (this%si_estimate_first .and. &
+              abs(lambda - lambda_old) .le. first_tol * lambda) then
+            settled = .true.
+            exit
+         end if
+      end do
+    end associate
+    if (.not. settled) then
+       call neko_error('solid: the first stability estimate of the ' // &
+            'semi-implicit scheme did not settle')
+    end if
+  end subroutine solid_si_power_iteration
+
+  !> Preconditioner of the pressure solve of the semi-implicit scheme:
+  !! \f$ (B M^{-1} B^T)^{-1} \f$ is close to \f$ \rho L^{-1} \f$ with the
+  !! Laplacian L of the pressure space and a zero pressure on the traction
+  !! boundaries, and at the pressure nodes of those boundaries the inverse
+  !! of the row sums of the operator over the boundary nodes, at the state
+  !! of the stored displacement gradient.
+  subroutine solid_si_boundary_block(this)
+    class(solid_t), intent(inout), target :: this
+    integer :: np
+
+    np = this%mix%dm%size()
+    associate (mix => this%mix)
+      call this%si_schur_apply(this%si_w, mix%msk)
+      ! The row sums at the boundary nodes and one elsewhere, so that the
+      ! inverse exists at every node
+      call field_col3(this%si_z, this%si_w, mix%msk, np)
+      call field_add2(this%si_z, mix%omsk, np)
+      call field_invcol3(mix%sbi, mix%msk, this%si_z, np)
+      if (field_glmin(this%si_z, np) .le. 0.0_rp) then
+         call neko_error('solid: the lumped pressure operator on the ' // &
+              'traction boundaries is not positive')
+      end if
+      mix%a_mass = 0.0_rp
+      mix%a_lap = this%mat%rho
+    end associate
+  end subroutine solid_si_boundary_block
+
+  !> Pressure operator of the semi-implicit scheme,
+  !! \f$ y = B M^{-1} B^T x \f$ at the state of the stored displacement
+  !! gradient: the volume rate of the acceleration that the pressure x
+  !! gives. Symmetric positive definite.
+  !! @param y Assembled vector of the pressure space.
+  !! @param x Pressure.
+  subroutine solid_si_schur_apply(this, y, x)
+    class(solid_t), intent(inout), target :: this
+    type(field_t), intent(inout) :: y
+    type(field_t), intent(in) :: x
+    integer :: n, c
+
+    n = this%dm%size()
+    associate (w => this%cg_w)
+      call this%mix%to_nodes(this%mix%qq%x, x)
+      if (NEKO_BCKND_DEVICE .eq. 1) then
+         call device_solid_pressure_force(w(1)%x_d, w(2)%x_d, w(3)%x_d, &
+              this%mix%qq%x_d, this%H_d, this%coef)
+      else
+         call solid_pressure_force(w(1)%x, w(2)%x, w(3)%x, this%mix%qq%x, &
+              this%H, this%coef)
+      end if
+      call this%gs%op(w(1)%x, w(2)%x, w(3)%x, n, GS_OP_ADD)
+      call this%bc_projector%apply(w(1)%x, w(2)%x, w(3)%x, n)
+      do c = 1, 3
+         call field_col2(w(c), this%si_minv, n)
+      end do
+      if (NEKO_BCKND_DEVICE .eq. 1) then
+         call device_solid_volume_rate(this%mix%cq%x_d, w(1)%x_d, &
+              w(2)%x_d, w(3)%x_d, this%H_d, this%coef)
+      else
+         call solid_volume_rate(this%mix%cq%x, w(1)%x, w(2)%x, w(3)%x, &
+              this%H, this%coef)
+      end if
+      call this%mix%from_nodes(y, this%mix%cq%x)
+    end associate
+  end subroutine solid_si_schur_apply
+
+  !> Preconditioned CG solve of the pressure correction of the
+  !! semi-implicit scheme, \f$ B M^{-1} B^T \delta p = r_c \f$, for mix%dp
+  !! with the right-hand side in mix%rc and a zero initial guess. Stops
+  !! when the root mean square volume change that the residual stands for
+  !! is below abs_tol.
+  !! @param abs_tol Tolerance.
+  !! @param iter Number of iterations taken.
+  subroutine solid_si_pressure_cg(this, abs_tol, iter)
+    class(solid_t), intent(inout), target :: this
+    real(kind=rp), intent(in) :: abs_tol
+    integer, intent(out) :: iter
+    real(kind=rp) :: rz, rz_old, alpha, rnorm
+    integer :: np
+    character(len=LOG_SIZE) :: log_buf
+
+    np = this%mix%dm%size()
+    associate (x => this%mix%dp, r => this%si_r, z => this%si_z, &
+         d => this%si_d, w => this%si_w)
+      call field_rzero(x, np)
+      call field_copy(r, this%mix%rc, np)
+      rz = 0.0_rp
+      do iter = 1, this%ksp_max_iter
+         call this%mix%precon(z, r)
+         rz_old = rz
+         rz = this%si_pdot(r, z)
+         if (iter .eq. 1) then
+            call field_copy(d, z, np)
+         else
+            call field_add2s1(d, z, rz / rz_old, np)
+         end if
+         call this%si_schur_apply(w, d)
+         alpha = rz / this%si_pdot(d, w)
+         call field_add2s2(x, d, alpha, np)
+         call field_add2s2(r, w, -alpha, np)
+         rnorm = this%mix%volume_error(r)
+         if (rnorm .le. abs_tol) return
+      end do
+    end associate
+    write(log_buf, '(A,ES10.3,A,ES10.3)') 'solid: semi-implicit pressure ' // &
+         'CG not converged, residual ', rnorm, ' tolerance ', abs_tol
+    call neko_error(trim(log_buf))
+  end subroutine solid_si_pressure_cg
+
+  !> Inner product of an assembled vector and a field of the pressure
+  !! space, each node counted once.
+  function solid_si_pdot(this, a, b) result(res)
+    class(solid_t), intent(in) :: this
+    type(field_t), intent(in) :: a, b
+    real(kind=rp) :: res
+    integer :: np
+
+    np = this%mix%dm%size()
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       res = device_glsc3(a%x_d, b%x_d, this%mix%coef%mult_d, np)
+    else
+       res = glsc3(a%x, b%x, this%mix%coef%mult, np)
+    end if
+  end function solid_si_pdot
+
   !> Solve for the trial state at the new time level, starting from the
   !! current trial displacement. The committed state is not changed.
   !! @param dt Time step.
@@ -1819,7 +2390,11 @@ contains
     class(solid_t), intent(inout), target :: this
     real(kind=rp), intent(in) :: dt
 
-    call this%newton(dt, .true., 1.0_rp)
+    if (this%time_scheme .eq. SOLID_SEMI_IMPLICIT) then
+       call this%semi_implicit_step(dt)
+    else
+       call this%newton(dt, .true., 1.0_rp)
+    end if
   end subroutine solid_solve_trial
 
   !> Linear response of the trial state to an interface stress:
@@ -1917,12 +2492,33 @@ contains
   subroutine solid_interface_impedance(this, dt)
     class(solid_t), intent(inout) :: this
     real(kind=rp), intent(in) :: dt
-    real(kind=rp) :: d, area, vpd
+    real(kind=rp) :: d, area, vpd, c_mass, c_stiff, hs
     integer :: m, k, q, lx, idx(4)
 
-    if (this%pc_mass_coef .lt. 0.0_rp) then
-       call neko_error('solid: interface_impedance needs a dynamic ' // &
-            'solve first')
+    if (this%time_scheme .eq. SOLID_SEMI_IMPLICIT) then
+       if (this%last_substeps .eq. 0) then
+          call neko_error('solid: interface_impedance needs a dynamic ' // &
+               'solve first')
+       end if
+       ! The displacement at the end of the step answers a nodal load f,
+       ! the same in the n substeps of size h, with
+       ! f theta h (n h_1 + h n (n - 1) / 2) / (rho B): theta is the weight
+       ! of the load of the solve and h_1 the velocity step of the first
+       ! substep. No stiffness term.
+       hs = dt / real(this%last_substeps, kind=rp)
+       c_mass = 1.0_rp / (this%last_load_weight * hs * &
+            (real(this%last_substeps, kind=rp) * 0.5_rp * (this%si_dt_n + hs) &
+            + hs * real(this%last_substeps * (this%last_substeps - 1), &
+            kind=rp) / 2.0_rp))
+       c_stiff = 0.0_rp
+    else
+       if (this%pc_mass_coef .lt. 0.0_rp) then
+          call neko_error('solid: interface_impedance needs a dynamic ' // &
+               'solve first')
+       end if
+       c_mass = this%pc_mass_coef
+       c_stiff = this%mat%lambda + 2.0_rp * this%mat%mu + &
+            2.0_rp * this%tangent%visc_coef
     end if
     lx = this%Xh%lx
     vpd = this%velocity_per_displacement(dt)
@@ -1943,9 +2539,7 @@ contains
        area = this%coef%get_area(idx(1), idx(2), idx(3), idx(4), &
             this%bc_interface%facet(m))
        ! A node on two interface facets of one element takes the softer one
-       d = ((this%mat%lambda + 2.0_rp * this%mat%mu + &
-            2.0_rp * this%tangent%visc_coef) * d + &
-            this%pc_mass_coef * this%mat%rho * &
+       d = (c_stiff * d + c_mass * this%mat%rho * &
             this%coef%B(idx(1), idx(2), idx(3), idx(4))) / (area * vpd)
        if (this%imp%x(k, 1, 1, 1) .gt. 0.0_rp) then
           d = min(d, this%imp%x(k, 1, 1, 1))
@@ -2024,6 +2618,17 @@ contains
     call field_copy(this%acz_n, this%acz, n)
     this%chkp_state(1) = this%dt_prev
     this%chkp_state(2) = real(this%n_commit, kind=rp)
+
+    if (this%time_scheme .eq. SOLID_SEMI_IMPLICIT) then
+       call field_copy(this%si_p_n, this%mix%p, this%mix%dm%size())
+       do c = 1, 3
+          call field_copy(this%fif_nm(c), this%fif_n(c), n)
+          call field_copy(this%fif_n(c), this%fif(c), n)
+       end do
+       this%si_dt_n = this%si_dt
+       this%si_state(1) = this%si_dt_n
+       this%si_estimate_pending = .true.
+    end if
   end subroutine solid_commit
 
   !> Register the committed state for checkpointing.
@@ -2084,6 +2689,25 @@ contains
        call payload%add_array('solid_p_n', this%mix%p%x, nglb, offset, &
             device_ptr = this%mix%p%x_d)
     end if
+    if (this%time_scheme .eq. SOLID_SEMI_IMPLICIT) then
+       ! The interface load of the two last steps and the last substep size
+       nglb = int(this%msh%glb_nelv, i8) * int(this%Xh%lxyz, i8)
+       offset = int(this%msh%offset_el, i8) * int(this%Xh%lxyz, i8)
+       call payload%add_array('solid_fifx_n', this%fif_n(1)%x, nglb, &
+            offset, device_ptr = this%fif_n(1)%x_d)
+       call payload%add_array('solid_fify_n', this%fif_n(2)%x, nglb, &
+            offset, device_ptr = this%fif_n(2)%x_d)
+       call payload%add_array('solid_fifz_n', this%fif_n(3)%x, nglb, &
+            offset, device_ptr = this%fif_n(3)%x_d)
+       call payload%add_array('solid_fifx_nm', this%fif_nm(1)%x, nglb, &
+            offset, device_ptr = this%fif_nm(1)%x_d)
+       call payload%add_array('solid_fify_nm', this%fif_nm(2)%x, nglb, &
+            offset, device_ptr = this%fif_nm(2)%x_d)
+       call payload%add_array('solid_fifz_nm', this%fif_nm(3)%x, nglb, &
+            offset, device_ptr = this%fif_nm(3)%x_d)
+       call payload%add_array('solid_si_state', this%si_state, &
+            replicated = .true.)
+    end if
     this%chkp_state(3) = real(this%time_scheme, kind=rp)
     call payload%add_array('solid_state', this%chkp_state, &
          replicated = .true.)
@@ -2124,6 +2748,16 @@ contains
     end if
     if (this%mat%incompressible) then
        call this%mix%p%copy_from(HOST_TO_DEVICE, .true.)
+    end if
+    if (this%time_scheme .eq. SOLID_SEMI_IMPLICIT) then
+       do c = 1, 3
+          call this%fif_n(c)%copy_from(HOST_TO_DEVICE, .false.)
+          call this%fif_nm(c)%copy_from(HOST_TO_DEVICE, .true.)
+       end do
+       call field_copy(this%si_p_n, this%mix%p, this%mix%dm%size())
+       this%si_dt_n = this%si_state(1)
+       this%si_estimate_pending = .true.
+       this%si_estimate_first = .true.
     end if
 
     n = this%dm%size()
@@ -2383,8 +3017,18 @@ contains
        call this%ls_r(c)%free()
        call this%s_n(c)%free()
        call this%proj_xbar(c)%free()
+       call this%fif_n(c)%free()
+       call this%fif_nm(c)%free()
+       call this%si_xk(c)%free()
+       call this%si_xc(c)%free()
     end do
     call this%rob_diag%free()
+    call this%si_minv%free()
+    call this%si_p_n%free()
+    call this%si_r%free()
+    call this%si_z%free()
+    call this%si_d%free()
+    call this%si_w%free()
     call this%rhoB%free()
     call this%work%free()
     call this%bc_projector%free()

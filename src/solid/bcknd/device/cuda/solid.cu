@@ -308,6 +308,177 @@ extern "C" {
   }
 
   /**
+   * Fortran wrapper for device CUDA force of the pressure q at the
+   * displacement gradient h
+   */
+  void cuda_solid_pressure_force(void *fu, void *fv, void *fw,
+                                 void *q, void *h, void *dx,
+                                 void *drdx, void *drdy, void *drdz,
+                                 void *dsdx, void *dsdy, void *dsdz,
+                                 void *dtdx, void *dtdy, void *dtdz,
+                                 void *jacinv, void *w3,
+                                 int *nelv, int *lx) {
+
+    const dim3 nthrds((*lx), (*lx), 1);
+    const dim3 nblcks((*nelv), 1, 1);
+    const cudaStream_t stream = (cudaStream_t) glb_cmd_queue;
+
+#define CASE(LX)                                                  \
+    case LX:                                                      \
+      solid_stress_divergence_kernel<real, LX, 5>                 \
+      <<<nblcks, nthrds, 0, stream>>>                             \
+      (                                                           \
+       (real *) fu, (real *) fv, (real *) fw, (real *) h,        \
+       (real *) NULL, (real *) NULL, (real *) NULL, (real *) dx, \
+       (real *) drdx, (real *) drdy, (real *) drdz,              \
+       (real *) dsdx, (real *) dsdy, (real *) dsdz,              \
+       (real *) dtdx, (real *) dtdy, (real *) dtdz,              \
+       (real *) jacinv, (real *) w3, 0, (real) 0.0, (real) 0.0,  \
+       (real) 0.0, (real) 0.0, (real) 0.0, (real) 0.0,           \
+       (real *) NULL, (real *) q, (real *) NULL, (real) 0.0);    \
+      CUDA_CHECK(cudaGetLastError()); \
+      break
+
+    switch(*lx) {
+      CASE(2);
+      CASE(3);
+      CASE(4);
+      CASE(5);
+      CASE(6);
+      CASE(7);
+      CASE(8);
+      CASE(9);
+      CASE(10);
+      CASE(11);
+      CASE(12);
+      CASE(13);
+      CASE(14);
+      CASE(15);
+      CASE(16);
+      default:
+        {
+          fprintf(stderr, __FILE__ ": size not supported: %d\n", *lx);
+          exit(1);
+        }
+    }
+#undef CASE
+  }
+
+  /**
+   * Fortran wrapper for device CUDA volume rate of (u, v, w) at the
+   * displacement gradient h, at the nodes in c
+   */
+  void cuda_solid_volume_rate(void *c, void *u, void *v, void *w,
+                              void *h, void *dx,
+                              void *drdx, void *drdy, void *drdz,
+                              void *dsdx, void *dsdy, void *dsdz,
+                              void *dtdx, void *dtdy, void *dtdz,
+                              void *jacinv, void *w3,
+                              int *nelv, int *lx) {
+
+    const dim3 nthrds((*lx), (*lx), 1);
+    const dim3 nblcks((*nelv), 1, 1);
+    const cudaStream_t stream = (cudaStream_t) glb_cmd_queue;
+
+#define CASE(LX)                                                  \
+    case LX:                                                      \
+      solid_stress_divergence_kernel<real, LX, 6>                 \
+      <<<nblcks, nthrds, 0, stream>>>                             \
+      (                                                           \
+       (real *) NULL, (real *) NULL, (real *) NULL, (real *) h,  \
+       (real *) u, (real *) v, (real *) w, (real *) dx,          \
+       (real *) drdx, (real *) drdy, (real *) drdz,              \
+       (real *) dsdx, (real *) dsdy, (real *) dsdz,              \
+       (real *) dtdx, (real *) dtdy, (real *) dtdz,              \
+       (real *) jacinv, (real *) w3, 0, (real) 0.0, (real) 0.0,  \
+       (real) 0.0, (real) 0.0, (real) 0.0, (real) 0.0,           \
+       (real *) NULL, (real *) NULL, (real *) c, (real) 0.0);    \
+      CUDA_CHECK(cudaGetLastError()); \
+      break
+
+    switch(*lx) {
+      CASE(2);
+      CASE(3);
+      CASE(4);
+      CASE(5);
+      CASE(6);
+      CASE(7);
+      CASE(8);
+      CASE(9);
+      CASE(10);
+      CASE(11);
+      CASE(12);
+      CASE(13);
+      CASE(14);
+      CASE(15);
+      CASE(16);
+      default:
+        {
+          fprintf(stderr, __FILE__ ": size not supported: %d\n", *lx);
+          exit(1);
+        }
+    }
+#undef CASE
+  }
+
+  /**
+   * Fortran wrapper for device CUDA volume change of the displacement
+   * (u, v, w) at the nodes in c, with its gradient stored in h
+   */
+  void cuda_solid_volume_change(void *c, void *h,
+                                void *u, void *v, void *w, void *dx,
+                                void *drdx, void *drdy, void *drdz,
+                                void *dsdx, void *dsdy, void *dsdz,
+                                void *dtdx, void *dtdy, void *dtdz,
+                                void *jacinv, void *w3,
+                                int *nelv, int *lx) {
+
+    const dim3 nthrds((*lx), (*lx), 1);
+    const dim3 nblcks((*nelv), 1, 1);
+    const cudaStream_t stream = (cudaStream_t) glb_cmd_queue;
+
+#define CASE(LX)                                                  \
+    case LX:                                                      \
+      solid_stress_divergence_kernel<real, LX, 7>                 \
+      <<<nblcks, nthrds, 0, stream>>>                             \
+      (                                                           \
+       (real *) NULL, (real *) NULL, (real *) NULL, (real *) h,  \
+       (real *) u, (real *) v, (real *) w, (real *) dx,          \
+       (real *) drdx, (real *) drdy, (real *) drdz,              \
+       (real *) dsdx, (real *) dsdy, (real *) dsdz,              \
+       (real *) dtdx, (real *) dtdy, (real *) dtdz,              \
+       (real *) jacinv, (real *) w3, 0, (real) 0.0, (real) 0.0,  \
+       (real) 0.0, (real) 0.0, (real) 0.0, (real) 0.0,           \
+       (real *) NULL, (real *) NULL, (real *) c, (real) 0.0);    \
+      CUDA_CHECK(cudaGetLastError()); \
+      break
+
+    switch(*lx) {
+      CASE(2);
+      CASE(3);
+      CASE(4);
+      CASE(5);
+      CASE(6);
+      CASE(7);
+      CASE(8);
+      CASE(9);
+      CASE(10);
+      CASE(11);
+      CASE(12);
+      CASE(13);
+      CASE(14);
+      CASE(15);
+      CASE(16);
+      default:
+        {
+          fprintf(stderr, __FILE__ ": size not supported: %d\n", *lx);
+          exit(1);
+        }
+    }
+#undef CASE
+  }
+
+  /**
    * Fortran wrapper for the pointwise terms of the inner product of two
    * vectors of displacement and pressure
    */

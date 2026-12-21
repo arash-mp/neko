@@ -40,7 +40,7 @@ module solid_operators
   use solid_material, only : solid_material_t, solid_material_stress, &
        solid_material_tangent, solid_material_viscous, &
        solid_material_pressure, solid_material_pressure_tangent, &
-       SOLID_MATERIAL_LINEAR, SOLID_MATERIAL_STVK, &
+       solid_material_cofactor, SOLID_MATERIAL_LINEAR, SOLID_MATERIAL_STVK, &
        SOLID_MATERIAL_NEO_HOOKEAN, SOLID_MATERIAL_MOONEY_RIVLIN
   use utils, only : neko_error
   implicit none
@@ -48,7 +48,8 @@ module solid_operators
 
   public :: solid_internal_force, solid_tangent_apply, &
        solid_viscous_force, solid_cheby_start, solid_cheby_step, &
-       solid_internal_force_mixed, solid_tangent_apply_mixed
+       solid_internal_force_mixed, solid_tangent_apply_mixed, &
+       solid_volume_change, solid_pressure_force, solid_volume_rate
 
 contains
 
@@ -298,6 +299,111 @@ contains
             t(:, :, :, :, 3), Dt, lx)
     end do
   end subroutine solid_tangent_apply_mixed
+
+  !> Volume change of a displacement field at the nodes, for the
+  !! semi-implicit scheme of an incompressible material.
+  !! @param c The volume change times the mass matrix, \f$ B (J - 1) \f$,
+  !! at every node.
+  !! @param H Displacement gradient at every node, updated on exit.
+  !! @param dx, dy, dz Displacement.
+  !! @param coef Coefficients of the reference configuration.
+  subroutine solid_volume_change(c, H, dx, dy, dz, coef)
+    type(coef_t), intent(in) :: coef
+    real(kind=rp), intent(inout), dimension(coef%Xh%lx, coef%Xh%lx, &
+         coef%Xh%lx, coef%msh%nelv) :: c
+    real(kind=rp), intent(inout) :: H(3, 3, coef%Xh%lx, coef%Xh%lx, &
+         coef%Xh%lx, coef%msh%nelv)
+    real(kind=rp), intent(in), dimension(coef%Xh%lx, coef%Xh%lx, &
+         coef%Xh%lx, coef%msh%nelv) :: dx, dy, dz
+    real(kind=rp) :: cof(3, 3), J
+    integer :: e, i, jj, k
+
+    do e = 1, coef%msh%nelv
+       call element_gradient(H(:, :, :, :, :, e), dx(:, :, :, e), &
+            dy(:, :, :, e), dz(:, :, :, e), coef, e)
+       do k = 1, coef%Xh%lx
+          do jj = 1, coef%Xh%lx
+             do i = 1, coef%Xh%lx
+                call solid_material_cofactor(H(:, :, i, jj, k, e), cof, J)
+                if (J .le. 0.0_rp) then
+                   call neko_error('solid: det(F) <= 0, an element is ' // &
+                        'inverted')
+                end if
+                c(i, jj, k, e) = coef%B(i, jj, k, e) * (J - 1.0_rp)
+             end do
+          end do
+       end do
+    end do
+  end subroutine solid_volume_change
+
+  !> Force of a pressure field on the displacement at a fixed geometry,
+  !! \f$ \int_{\Omega_0} q J F^{-T} : \nabla_0 \phi \f$. This is minus the
+  !! pressure part of the internal force of an incompressible material, and
+  !! the transpose of `solid_volume_rate`.
+  !! @param fx, fy, fz Element-local (unassembled) force.
+  !! @param q Pressure at the nodes of the displacement.
+  !! @param H Displacement gradient of the geometry.
+  !! @param coef Coefficients of the reference configuration.
+  subroutine solid_pressure_force(fx, fy, fz, q, H, coef)
+    type(coef_t), intent(in) :: coef
+    real(kind=rp), intent(inout), dimension(coef%Xh%lx, coef%Xh%lx, &
+         coef%Xh%lx, coef%msh%nelv) :: fx, fy, fz
+    real(kind=rp), intent(in), dimension(coef%Xh%lx, coef%Xh%lx, &
+         coef%Xh%lx, coef%msh%nelv) :: q
+    real(kind=rp), intent(in) :: H(3, 3, coef%Xh%lx, coef%Xh%lx, &
+         coef%Xh%lx, coef%msh%nelv)
+    real(kind=rp) :: P1(3, 3, coef%Xh%lx, coef%Xh%lx, coef%Xh%lx)
+    real(kind=rp) :: J
+    integer :: e, i, jj, k
+
+    do e = 1, coef%msh%nelv
+       do k = 1, coef%Xh%lx
+          do jj = 1, coef%Xh%lx
+             do i = 1, coef%Xh%lx
+                call solid_material_cofactor(H(:, :, i, jj, k, e), &
+                     P1(:, :, i, jj, k), J)
+                P1(:, :, i, jj, k) = q(i, jj, k, e) * P1(:, :, i, jj, k)
+             end do
+          end do
+       end do
+       call element_weak_divergence(fx(:, :, :, e), fy(:, :, :, e), &
+            fz(:, :, :, e), P1, coef, e)
+    end do
+  end subroutine solid_pressure_force
+
+  !> Rate of the volume change of a velocity field at a fixed geometry,
+  !! \f$ B \, J F^{-T} : \nabla_0 u \f$ with the mass matrix B, at every
+  !! node: the linearised volume change of a displacement increment.
+  !! @param c The result at the nodes of the displacement.
+  !! @param u, v, w The velocity or displacement increment.
+  !! @param H Displacement gradient of the geometry.
+  !! @param coef Coefficients of the reference configuration.
+  subroutine solid_volume_rate(c, u, v, w, H, coef)
+    type(coef_t), intent(in) :: coef
+    real(kind=rp), intent(inout), dimension(coef%Xh%lx, coef%Xh%lx, &
+         coef%Xh%lx, coef%msh%nelv) :: c
+    real(kind=rp), intent(in), dimension(coef%Xh%lx, coef%Xh%lx, &
+         coef%Xh%lx, coef%msh%nelv) :: u, v, w
+    real(kind=rp), intent(in) :: H(3, 3, coef%Xh%lx, coef%Xh%lx, &
+         coef%Xh%lx, coef%msh%nelv)
+    real(kind=rp) :: G(3, 3, coef%Xh%lx, coef%Xh%lx, coef%Xh%lx)
+    real(kind=rp) :: cof(3, 3), J
+    integer :: e, i, jj, k
+
+    do e = 1, coef%msh%nelv
+       call element_gradient(G, u(:, :, :, e), v(:, :, :, e), &
+            w(:, :, :, e), coef, e)
+       do k = 1, coef%Xh%lx
+          do jj = 1, coef%Xh%lx
+             do i = 1, coef%Xh%lx
+                call solid_material_cofactor(H(:, :, i, jj, k, e), cof, J)
+                c(i, jj, k, e) = coef%B(i, jj, k, e) * &
+                     sum(cof * G(:, :, i, jj, k))
+             end do
+          end do
+       end do
+    end do
+  end subroutine solid_volume_rate
 
   !> Add the viscous force of a velocity field,
   !! \f$ \int_{\Omega_0} P_v(H, \nabla_0 v) : \nabla_0 \phi \f$ with the

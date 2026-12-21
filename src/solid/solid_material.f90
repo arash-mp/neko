@@ -92,7 +92,8 @@ module solid_material
 
   public :: solid_material_stress, solid_material_tangent, &
        solid_material_viscous, solid_material_pressure, &
-       solid_material_pressure_tangent, solid_material_mean_pressure
+       solid_material_pressure_tangent, solid_material_mean_pressure, &
+       solid_material_cofactor
 
 contains
 
@@ -348,6 +349,33 @@ contains
     end do
     pm = -sum(P * F) / (3.0_rp * (c + 1.0_rp))
   end function solid_material_mean_pressure
+
+  !> Cofactor \f$ J F^{-T} \f$ and determinant J of the deformation
+  !! gradient F = I + H.
+  !! @param H Displacement gradient.
+  !! @param C The cofactor.
+  !! @param J The determinant.
+  pure subroutine solid_material_cofactor(H, C, J)
+    real(kind=rp), intent(in) :: H(3, 3)
+    real(kind=rp), intent(out) :: C(3, 3), J
+    real(kind=rp) :: F(3, 3)
+    integer :: i
+
+    F = H
+    do i = 1, 3
+       F(i, i) = F(i, i) + 1.0_rp
+    end do
+    C(1, 1) = F(2, 2) * F(3, 3) - F(2, 3) * F(3, 2)
+    C(1, 2) = F(2, 3) * F(3, 1) - F(2, 1) * F(3, 3)
+    C(1, 3) = F(2, 1) * F(3, 2) - F(2, 2) * F(3, 1)
+    C(2, 1) = F(1, 3) * F(3, 2) - F(1, 2) * F(3, 3)
+    C(2, 2) = F(1, 1) * F(3, 3) - F(1, 3) * F(3, 1)
+    C(2, 3) = F(1, 2) * F(3, 1) - F(1, 1) * F(3, 2)
+    C(3, 1) = F(1, 2) * F(2, 3) - F(1, 3) * F(2, 2)
+    C(3, 2) = F(1, 3) * F(2, 1) - F(1, 1) * F(2, 3)
+    C(3, 3) = F(1, 1) * F(2, 2) - F(1, 2) * F(2, 1)
+    J = F(1, 1) * C(1, 1) + F(1, 2) * C(1, 2) + F(1, 3) * C(1, 3)
+  end subroutine solid_material_cofactor
 
   !> Inverse G and determinant J of a 3 x 3 matrix F.
   pure subroutine inverse(G, J, F)

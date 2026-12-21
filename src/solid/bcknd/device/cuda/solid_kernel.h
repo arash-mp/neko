@@ -473,9 +473,16 @@ __inline__ __device__ void solid_material_pressure_tangent(const T * H,
  * of the pressure at the pressure pr added. cv takes minus the increment
  * of the volume change times the mass matrix. The mass term, mass times the
  * mass matrix times (u, v, w), is added to the result.
+ * MODE = 5: force of the pressure dpr at the gradient in h. The stress is
+ * dpr J F^{-T}. (u, v, w) is not used.
+ * MODE = 6: volume rate of (u, v, w) at the gradient in h. cv takes
+ * J F^{-T} : G times the mass matrix. The result (fu, fv, fw) is not used.
+ * MODE = 7: volume change of the displacement (u, v, w). G is stored in h
+ * and cv takes J - 1 times the mass matrix. The result (fu, fv, fw) is not
+ * used.
  *
  * h holds the 3x3 gradient of every node, h[a + 3*b + 9*node]. pr, dpr, cv
- * and mass are used in the modes 3 and 4 only.
+ * and mass are used in the modes 3 to 7 only.
  */
 template< typename T, const int LX, const int MODE >
 __global__ void __launch_bounds__(LX*LX,3)
@@ -546,13 +553,13 @@ __global__ void __launch_bounds__(LX*LX,3)
 
 #pragma unroll
   for (int k = 0; k < LX; ++k) {
-    ru[k] = u[ij + k*LX*LX + ele];
+    if (MODE != 5) {
+      ru[k] = u[ij + k*LX*LX + ele];
+      rv[k] = v[ij + k*LX*LX + ele];
+      rw[k] = w[ij + k*LX*LX + ele];
+    }
     ruw[k] = 0.0;
-
-    rv[k] = v[ij + k*LX*LX + ele];
     rvw[k] = 0.0;
-
-    rw[k] = w[ij + k*LX*LX + ele];
     rww[k] = 0.0;
   }
 
@@ -572,72 +579,78 @@ __global__ void __launch_bounds__(LX*LX,3)
     const T jacinv_local = jacinv[ijk+ele];
     const T wq = weight3[ijk];
 
-    T uttmp = 0.0;
-    T vttmp = 0.0;
-    T wttmp = 0.0;
-    shu[ij] = ru[k];
-    shv[ij] = rv[k];
-    shw[ij] = rw[k];
-#pragma unroll
-    for (int l = 0; l < LX; l++) {
-      uttmp += shdx[k+l*LX] * ru[l];
-      vttmp += shdx[k+l*LX] * rv[l];
-      wttmp += shdx[k+l*LX] * rw[l];
-    }
-    __syncthreads();
-
-    T urtmp = 0.0;
-    T ustmp = 0.0;
-
-    T vrtmp = 0.0;
-    T vstmp = 0.0;
-
-    T wrtmp = 0.0;
-    T wstmp = 0.0;
-#pragma unroll
-    for (int l = 0; l < LX; l++) {
-      urtmp += shdx[i+l*LX] * shu[l+j*LX];
-      ustmp += shdx[j+l*LX] * shu[i+l*LX];
-
-      vrtmp += shdx[i+l*LX] * shv[l+j*LX];
-      vstmp += shdx[j+l*LX] * shv[i+l*LX];
-
-      wrtmp += shdx[i+l*LX] * shw[l+j*LX];
-      wstmp += shdx[j+l*LX] * shw[i+l*LX];
-    }
-
     /* Gradient, G[a + 3*b] = d u_a / d X_b. The arrays drdx etc. hold the
        inverse metrics times the Jacobian. */
     T G[9];
-    G[0] = (urtmp * drdx_local +
-            ustmp * dsdx_local +
-            uttmp * dtdx_local) * jacinv_local;
-    G[3] = (urtmp * drdy_local +
-            ustmp * dsdy_local +
-            uttmp * dtdy_local) * jacinv_local;
-    G[6] = (urtmp * drdz_local +
-            ustmp * dsdz_local +
-            uttmp * dtdz_local) * jacinv_local;
+    if (MODE != 5) {
+      T uttmp = 0.0;
+      T vttmp = 0.0;
+      T wttmp = 0.0;
+      shu[ij] = ru[k];
+      shv[ij] = rv[k];
+      shw[ij] = rw[k];
+#pragma unroll
+      for (int l = 0; l < LX; l++) {
+        uttmp += shdx[k+l*LX] * ru[l];
+        vttmp += shdx[k+l*LX] * rv[l];
+        wttmp += shdx[k+l*LX] * rw[l];
+      }
+      __syncthreads();
 
-    G[1] = (vrtmp * drdx_local +
-            vstmp * dsdx_local +
-            vttmp * dtdx_local) * jacinv_local;
-    G[4] = (vrtmp * drdy_local +
-            vstmp * dsdy_local +
-            vttmp * dtdy_local) * jacinv_local;
-    G[7] = (vrtmp * drdz_local +
-            vstmp * dsdz_local +
-            vttmp * dtdz_local) * jacinv_local;
+      T urtmp = 0.0;
+      T ustmp = 0.0;
 
-    G[2] = (wrtmp * drdx_local +
-            wstmp * dsdx_local +
-            wttmp * dtdx_local) * jacinv_local;
-    G[5] = (wrtmp * drdy_local +
-            wstmp * dsdy_local +
-            wttmp * dtdy_local) * jacinv_local;
-    G[8] = (wrtmp * drdz_local +
-            wstmp * dsdz_local +
-            wttmp * dtdz_local) * jacinv_local;
+      T vrtmp = 0.0;
+      T vstmp = 0.0;
+
+      T wrtmp = 0.0;
+      T wstmp = 0.0;
+#pragma unroll
+      for (int l = 0; l < LX; l++) {
+        urtmp += shdx[i+l*LX] * shu[l+j*LX];
+        ustmp += shdx[j+l*LX] * shu[i+l*LX];
+
+        vrtmp += shdx[i+l*LX] * shv[l+j*LX];
+        vstmp += shdx[j+l*LX] * shv[i+l*LX];
+
+        wrtmp += shdx[i+l*LX] * shw[l+j*LX];
+        wstmp += shdx[j+l*LX] * shw[i+l*LX];
+      }
+
+      G[0] = (urtmp * drdx_local +
+              ustmp * dsdx_local +
+              uttmp * dtdx_local) * jacinv_local;
+      G[3] = (urtmp * drdy_local +
+              ustmp * dsdy_local +
+              uttmp * dtdy_local) * jacinv_local;
+      G[6] = (urtmp * drdz_local +
+              ustmp * dsdz_local +
+              uttmp * dtdz_local) * jacinv_local;
+
+      G[1] = (vrtmp * drdx_local +
+              vstmp * dsdx_local +
+              vttmp * dtdx_local) * jacinv_local;
+      G[4] = (vrtmp * drdy_local +
+              vstmp * dsdy_local +
+              vttmp * dtdy_local) * jacinv_local;
+      G[7] = (vrtmp * drdz_local +
+              vstmp * dsdz_local +
+              vttmp * dtdz_local) * jacinv_local;
+
+      G[2] = (wrtmp * drdx_local +
+              wstmp * dsdx_local +
+              wttmp * dtdx_local) * jacinv_local;
+      G[5] = (wrtmp * drdy_local +
+              wstmp * dsdy_local +
+              wttmp * dtdy_local) * jacinv_local;
+      G[8] = (wrtmp * drdz_local +
+              wstmp * dsdz_local +
+              wttmp * dtdz_local) * jacinv_local;
+    }
+    else {
+      /* The barrier between the planes of the divergence */
+      __syncthreads();
+    }
 
     T P[9];
     if (MODE == 1) {
@@ -684,6 +697,48 @@ __global__ void __launch_bounds__(LX*LX,3)
         solid_material_viscous<T>(law, visc, H, G, P);
       }
       cv[ijk+ele] = -wq / jacinv_local * dvol;
+    }
+    else if (MODE == 5) {
+      T F[9];
+      T Fi[9];
+      const T s = dpr[ijk+ele] * solid_deformation<T>(h + 9*(ijk+ele), F, Fi);
+#pragma unroll
+      for (int b = 0; b < 3; b++) {
+#pragma unroll
+        for (int a = 0; a < 3; a++) {
+          P[a + 3*b] = s * Fi[b + 3*a];
+        }
+      }
+    }
+    else if (MODE == 6) {
+      T F[9];
+      T Fi[9];
+      const T J = solid_deformation<T>(h + 9*(ijk+ele), F, Fi);
+      T th = 0.0;
+#pragma unroll
+      for (int b = 0; b < 3; b++) {
+#pragma unroll
+        for (int a = 0; a < 3; a++) {
+          th += Fi[b + 3*a] * G[a + 3*b];
+        }
+      }
+      cv[ijk+ele] = wq / jacinv_local * J * th;
+      /* No divergence: the barrier between the planes of the gradient */
+      __syncthreads();
+      continue;
+    }
+    else if (MODE == 7) {
+      T F[9];
+      T Fi[9];
+#pragma unroll
+      for (int c = 0; c < 9; c++) {
+        h[c + 9*(ijk+ele)] = G[c];
+      }
+      cv[ijk+ele] = wq / jacinv_local
+        * (solid_deformation<T>(G, F, Fi) - 1.0);
+      /* No divergence: the barrier between the planes of the gradient */
+      __syncthreads();
+      continue;
     }
     else {
 #pragma unroll
@@ -759,6 +814,9 @@ __global__ void __launch_bounds__(LX*LX,3)
       fu[ij + k*LX*LX + ele] = ruw[k] + bm * ru[k];
       fv[ij + k*LX*LX + ele] = rvw[k] + bm * rv[k];
       fw[ij + k*LX*LX + ele] = rww[k] + bm * rw[k];
+    }
+    else if (MODE == 6 || MODE == 7) {
+      /* No force */
     }
     else {
       fu[ij + k*LX*LX + ele] = ruw[k];

@@ -44,7 +44,7 @@
 !! only.
 module fluid_pnpn_fsi_flexible
   use fluid_pnpn, only : fluid_pnpn_t
-  use solid, only : solid_t
+  use solid, only : solid_t, SOLID_SEMI_IMPLICIT
   use ale_mesh_extension, only : ale_mesh_extension_t, ALE_EXT_ELASTICITY, &
        ALE_EXT_EXPLICIT
   use ale_routines_cpu, only : update_ale_mesh_bdf_cpu
@@ -2028,16 +2028,44 @@ contains
           ! relative to the velocity given to the fluid in this pass
           res_target = this%tol * this%interface_rms(this%vs - this%r)
        end if
-       write(log_buf, '(A12,A3,A7,1x,A7,1x,A15,1x,A15,1x,A15)') &
-            'Solid       ', ' | ', 'Newton:', &
-            merge('MINRES:', '    CG:', this%solid%mat%incompressible), &
-            'Start res.:', 'Final res.:', 'Tolerance:'
-       call neko_log%message(log_buf)
-       write(log_buf, '(A12,A3,I7,1x,I7,1x,E15.9,1x,E15.9,1x,E15.9)') &
-            step_str, ' | ', this%solid%last_newton_iter, &
-            this%solid%last_ksp_iter, this%solid%last_res_start, &
-            this%solid%last_res_final, this%solid%last_tol
-       call neko_log%message(log_buf)
+       if (this%solid%time_scheme .eq. SOLID_SEMI_IMPLICIT) then
+          ! Substeps of the pass, the pressure iterations of all substeps,
+          ! the substep over its stability limit and the time step over
+          ! half the shortest period of the solid
+          write(log_buf, '(A12,A3,A9,1x,A7,1x,A15,1x,A15)') &
+               'Solid       ', ' | ', 'Substeps:', '    CG:', 'CFL:', &
+               'Step CFL:'
+          call neko_log%message(log_buf)
+          write(log_buf, '(A12,A3,I9,1x,I7,1x,E15.9,1x,E15.9)') &
+               step_str, ' | ', this%solid%last_substeps, &
+               this%solid%last_ksp_iter, this%solid%last_cfl, &
+               this%solid%last_step_cfl
+          call neko_log%message(log_buf)
+          ! The interface load of the solid changes once per time step, so
+          ! a mode of the solid that passes half a period in a time step is
+          ! driven in resonance through the added mass of the fluid
+          if (this%solid%last_step_cfl .gt. this%solid%si_step_cfl) then
+             write(log_buf, '(A,ES10.3,A,ES10.3,A)') &
+                  'time step ', time%dt, ' above the limit ', &
+                  time%dt * this%solid%si_step_cfl / &
+                  this%solid%last_step_cfl, ' of the semi-implicit solid'
+             call neko_log%message(log_buf)
+             call neko_error("fsi: the time step is above " // &
+                  "semi_implicit.step_cfl times half the shortest " // &
+                  "period of the solid")
+          end if
+       else
+          write(log_buf, '(A12,A3,A7,1x,A7,1x,A15,1x,A15,1x,A15)') &
+               'Solid       ', ' | ', 'Newton:', &
+               merge('MINRES:', '    CG:', this%solid%mat%incompressible), &
+               'Start res.:', 'Final res.:', 'Tolerance:'
+          call neko_log%message(log_buf)
+          write(log_buf, '(A12,A3,I7,1x,I7,1x,E15.9,1x,E15.9,1x,E15.9)') &
+               step_str, ' | ', this%solid%last_newton_iter, &
+               this%solid%last_ksp_iter, this%solid%last_res_start, &
+               this%solid%last_res_final, this%solid%last_tol
+          call neko_log%message(log_buf)
+       end if
        if (this%solid%mat%incompressible) then
           ! Root mean square volume change left by the weak constraint
           write(log_buf, '(A12,A3,A15,3x,A15)') &
