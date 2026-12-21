@@ -45,7 +45,7 @@ module solid
   use mesh, only : mesh_t
   use space, only : space_t, GLL
   use dofmap, only : dofmap_t
-  use gather_scatter, only : gs_t, GS_OP_ADD
+  use gather_scatter, only : gs_t, GS_OP_ADD, GS_OP_MAX
   use coefs, only : coef_t
   use field, only : field_t
   use checkpoint_payload, only : checkpoint_payload_t
@@ -133,7 +133,8 @@ module solid
      !> Velocity of the trial state handed to the fluid.
      type(field_t) :: vfx, vfy, vfz
      !> Impedance of the solid surface at the interface facet nodes, zero
-     !! elsewhere, see interface_impedance.
+     !! elsewhere, see interface_impedance; or its compliance, see
+     !! interface_compliance.
      type(field_t) :: imp
      !> Committed displacement and velocity one level older, the time step
      !! of the last trial and of the last committed step, and the number of
@@ -344,6 +345,8 @@ module solid
           solid_velocity_per_displacement
      procedure, pass(this) :: interface_impedance => &
           solid_interface_impedance
+     procedure, pass(this) :: interface_compliance => &
+          solid_interface_compliance
      procedure, pass(this) :: monitor_value => solid_monitor_value
      procedure, pass(this) :: output_pressure => solid_output_pressure
      procedure, pass(this) :: volume_ratio_range => solid_volume_ratio_range
@@ -2548,6 +2551,58 @@ contains
     end do
     call this%imp%copy_from(HOST_TO_DEVICE, .true.)
   end subroutine solid_interface_impedance
+
+  !> Compliance of the solid surface, change of the velocity into the
+  !! solid per change of a pressure on the interface, at the nodes of the
+  !! interface, in the field `imp`.
+  !! @details From the response of the solid to a uniform unit pressure,
+  !! with the tangent of the last trial solve (solve_trial must have been
+  !! called in this time step): the exact answer of the time step to a
+  !! pressure that varies slowly along the surface, with the neighbours
+  !! and the fixed boundaries, where it goes to zero. A node where the
+  !! surface moves towards the pressure gets zero. The response and its
+  !! load are left in zl and zf as by solve_load_response.
+  !! @param dt Time step.
+  !! @param solve Solve the response. If false, the response that
+  !! solve_load_response left in zl for a uniform unit pressure is used.
+  !! @param iter Number of CG iterations taken.
+  !! @note Device port: the response is solved on the device, the normal
+  !! component is taken on the host from the host copies of the geometry
+  !! of the (fixed) solid mesh, then copied.
+  subroutine solid_interface_compliance(this, dt, solve, iter)
+    class(solid_t), intent(inout), target :: this
+    real(kind=rp), intent(in) :: dt
+    logical, intent(in) :: solve
+    integer, intent(out) :: iter
+    real(kind=rp) :: sig(6, this%n_if), nrm(3), c, vpd
+    integer :: m, k, lx, idx(4)
+
+    ! Stress of a uniform unit pressure
+    sig(1:3, :) = -1.0_rp
+    sig(4:6, :) = 0.0_rp
+    iter = 0
+    if (solve) call this%solve_load_response(sig, iter)
+    call this%zl(1)%copy_from(DEVICE_TO_HOST, .false.)
+    call this%zl(2)%copy_from(DEVICE_TO_HOST, .false.)
+    call this%zl(3)%copy_from(DEVICE_TO_HOST, .true.)
+
+    lx = this%Xh%lx
+    vpd = this%velocity_per_displacement(dt)
+    this%imp%x = 0.0_rp
+    do m = 1, this%n_if
+       k = this%bc_interface%facet_node_msk(m)
+       idx = nonlinear_index(k, lx, lx, lx)
+       nrm = this%coef%get_normal(idx(1), idx(2), idx(3), idx(4), &
+            this%bc_interface%facet(m))
+       c = -vpd * (this%zl(1)%x(k, 1, 1, 1) * nrm(1) + &
+            this%zl(2)%x(k, 1, 1, 1) * nrm(2) + &
+            this%zl(3)%x(k, 1, 1, 1) * nrm(3))
+       this%imp%x(k, 1, 1, 1) = max(c, this%imp%x(k, 1, 1, 1))
+    end do
+    call this%imp%copy_from(HOST_TO_DEVICE, .true.)
+    ! The same value at all copies of a node
+    call this%gs%op(this%imp, GS_OP_MAX)
+  end subroutine solid_interface_compliance
 
   !> Solve the static problem with incremental loading.
   subroutine solid_solve_static(this)

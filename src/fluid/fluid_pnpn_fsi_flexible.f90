@@ -187,6 +187,19 @@ module fluid_pnpn_fsi_flexible
      logical :: am_model = .false.
      !> Solid impedance from the solid (automatic) or one given value.
      logical :: am_auto = .true.
+     !> Solid impedance from the response of the solid to a uniform
+     !! pressure, see added_mass_impedance.
+     logical :: am_response = .false.
+     !> Method 'robin_neumann': the added-mass model is a Robin condition
+     !! of the fluid on the interface, see robin_correct. No quasi-Newton
+     !! method.
+     logical :: robin = .false.
+     !> Pressure of the load of the solid at the fluid interface nodes, the
+     !! change of the normal interface velocity that the Robin condition
+     !! made in the last sub-iteration, and its surface-weighted RMS.
+     real(kind=rp), allocatable :: rn_p(:)
+     real(kind=rp), allocatable :: rn_dv(:, :)
+     real(kind=rp) :: rn_corr = 0.0_rp
      real(kind=rp) :: am_zs_value = 0.0_rp
      !> Relative tolerance and iteration limit of the model solve.
      real(kind=rp) :: am_tol = 1e-2_rp
@@ -304,7 +317,13 @@ module fluid_pnpn_fsi_flexible
           flex_set_boundary_weights
      procedure, pass(this), private :: constrain_volume => &
           flex_constrain_volume
-     procedure, pass(this), private :: remove_iterate_flux => &
+     procedure, pass(this), private :: interface_normals => &
+         flex_interface_normals
+    procedure, pass(this), private :: robin_start => flex_robin_start
+    procedure, pass(this), private :: interface_pressure => &
+         flex_interface_pressure
+    procedure, pass(this), private :: robin_correct => flex_robin_correct
+    procedure, pass(this), private :: remove_iterate_flux => &
           flex_remove_iterate_flux
      procedure, pass(this), private :: iqn_update => flex_iqn_update
      procedure, pass(this), private :: added_mass_model => &
@@ -373,6 +392,9 @@ contains
     else if (this%am_auto) then
        write(log_buf, '(A,ES9.2)') 'Added mass model                : ' // &
             'automatic impedance, tolerance ', this%am_tol
+    else if (this%am_response) then
+       write(log_buf, '(A,ES9.2)') 'Added mass model                : ' // &
+            'pressure response, tolerance ', this%am_tol
     else
        write(log_buf, '(A,ES9.2,A,ES9.2)') &
             'Added mass model                : impedance ', &
@@ -480,11 +502,14 @@ contains
          this%volume_constraint, .false.)
     call json_get_or_default(params, 'fsi.subiteration.method', method, &
          'iqn_ils')
-    if (method .ne. 'iqn_ils' .and. method .ne. 'iqn_imvj') then
-       call neko_error("fsi.subiteration.method must be 'iqn_ils' or " // &
-            "'iqn_imvj'")
+    if (method .ne. 'iqn_ils' .and. method .ne. 'iqn_imvj' .and. &
+         method .ne. 'robin_neumann') then
+       call neko_error("fsi.subiteration.method must be 'iqn_ils', " // &
+            "'iqn_imvj' or 'robin_neumann'")
     end if
     this%imvj = method .eq. 'iqn_imvj'
+    this%robin = method .eq. 'robin_neumann'
+    this%method_name = method
     call json_get_or_default(params, &
          'fsi.subiteration.added_mass_model.enabled', this%am_model, .false.)
     if (this%am_model) then
@@ -495,12 +520,19 @@ contains
        call json_get_or_default(params, &
             'fsi.subiteration.added_mass_model.impedance', method, &
             'automatic')
-       if (method .ne. 'automatic' .and. method .ne. 'manual') then
+       if (method .ne. 'automatic' .and. method .ne. 'manual' .and. &
+            method .ne. 'pressure_response') then
           call neko_error('fsi.subiteration.added_mass_model.impedance ' // &
-               "must be 'automatic' or 'manual'")
+               "must be 'automatic', 'manual' or 'pressure_response'")
        end if
        this%am_auto = method .eq. 'automatic'
-       if (.not. this%am_auto) then
+       this%am_response = method .eq. 'pressure_response'
+       if (this%am_response .neqv. this%robin) then
+          call neko_error("fsi.subiteration.method 'robin_neumann' and " // &
+               "added_mass_model.impedance 'pressure_response' need " // &
+               'each other')
+       end if
+       if (method .eq. 'manual') then
           call json_get(params, &
                'fsi.subiteration.added_mass_model.impedance_value', &
                this%am_zs_value)
@@ -534,6 +566,19 @@ contains
          this%predictor_order, 0)
     if (this%predictor_order .lt. 0 .or. this%predictor_order .gt. 2) then
        call neko_error('fsi.subiteration.predictor_order must be 0, 1 or 2')
+    end if
+    if (this%robin) then
+       if (.not. this%am_model) then
+          call neko_error("fsi.subiteration.method 'robin_neumann' needs " // &
+               'fsi.subiteration.added_mass_model.enabled')
+       end if
+       if (this%predictor_order .ne. 0 .or. this%am_length .ne. 0.0_rp) then
+          call neko_error("fsi.subiteration.method 'robin_neumann' needs " // &
+               'predictor_order 0 and added_mass_length 0')
+       end if
+       allocate(this%rn_p(this%ale%bc_moving%msk(0)))
+       allocate(this%rn_dv(this%ale%bc_moving%msk(0), 3))
+       this%rn_dv = 0.0_rp
     end if
     call json_get_or_default(params, &
          'fsi.subiteration.projection_in_all_subiterations', &
@@ -678,7 +723,6 @@ contains
     end do
     call this%buf_f%init(n_f)
 
-    this%method_name = method
     this%results_name = fname
     call neko_log%end_section()
   end subroutine fluid_flex_init
@@ -1038,6 +1082,115 @@ contains
     end subroutine add_facet
   end subroutine flex_set_boundary_weights
 
+  !> Outward normal of the fluid times the surface weight at the interface
+  !! nodes of the trial mesh, in nda.
+  !! @note Device port: read on the host, the coefficients keep the normals
+  !! and the surface weights current there.
+  subroutine flex_interface_normals(this)
+    class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
+    real(kind=rp) :: nrm(3), area
+    integer :: i, k, m, idx(4)
+
+    this%nda = 0.0_rp
+    associate (bc => this%ale%bc_moving)
+      do i = 1, size(this%facet_if)
+         k = bc%facet_node_msk(i)
+         m = this%facet_if(i)
+         idx = nonlinear_index(k, this%Xh%lx, this%Xh%ly, this%Xh%lz)
+         nrm = this%c_Xh%get_normal(idx(1), idx(2), idx(3), idx(4), &
+              bc%facet(i))
+         area = this%c_Xh%get_area(idx(1), idx(2), idx(3), idx(4), &
+              bc%facet(i))
+         this%nda(m, :) = this%nda(m, :) + area * nrm
+      end do
+    end associate
+  end subroutine flex_interface_normals
+
+  !> Start of a time step with the Robin condition: the solid under the
+  !! load of the accepted fluid state gives the first interface velocity,
+  !! and the pressure of that load is the reference of the Robin condition.
+  !! @details So the interface velocity given to the fluid is always the
+  !! answer of the solid to the reference pressure, and both come from the
+  !! accepted fluid state: nothing else is kept between the steps.
+  !! @param time Time state of the step.
+  subroutine flex_robin_start(this, time)
+    class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
+    type(time_state_t), intent(in) :: time
+    character(len=LOG_SIZE) :: log_buf
+    integer :: i, k
+
+    call this%transfer_stress()
+    call this%solid%solve_trial(real(time%dt, kind=rp))
+    call this%transfer_velocity()
+    if (this%volume_constraint) then
+       ! The first interface velocity without net flux, on the accepted mesh
+       call this%interface_normals()
+       call this%constrain_volume(time, .true.)
+    end if
+    do i = 1, this%ale%bc_moving%msk(0)
+       k = this%ale%bc_moving%msk(i)
+       this%vg_x%x(k, 1, 1, 1) = this%vs(i, 1)
+       this%vg_y%x(k, 1, 1, 1) = this%vs(i, 2)
+       this%vg_z%x(k, 1, 1, 1) = this%vs(i, 3)
+    end do
+    call this%interface_pressure(this%rn_p)
+    write(log_buf, '(A,I0,A,I0)') 'Robin start: solid under the accepted ' // &
+         'load, Newton ', this%solid%last_newton_iter, &
+         trim(merge(', MINRES ', ', CG     ', &
+         this%solid%mat%incompressible)), this%solid%last_ksp_iter
+    call neko_log%message(log_buf)
+  end subroutine flex_robin_start
+
+  !> Fluid pressure at the fluid interface nodes, on the host.
+  subroutine flex_interface_pressure(this, vals)
+    class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
+    real(kind=rp), intent(out) :: vals(:)
+    integer :: n_f
+
+    n_f = this%ale%bc_moving%msk(0)
+    if (n_f .eq. 0) return
+    call field_masked_gather_copy_0(this%buf_f%x, this%p, &
+         this%ale%bc_moving%msk, this%dm_Xh%size(), n_f)
+    if (NEKO_BCKND_DEVICE .eq. 1) then
+       call device_memcpy(this%buf_f%x, this%buf_f%x_d, n_f, &
+            DEVICE_TO_HOST, .true.)
+    end if
+    vals = this%buf_f%x(1:n_f)
+  end subroutine flex_interface_pressure
+
+  !> Robin condition of the fluid on the interface, applied to the
+  !! pressure of the fluid solve of this sub-iteration.
+  !! @details The fluid was solved with the interface velocity
+  !! \f$ v \f$, the answer of the solid to the reference pressure
+  !! \f$ p_r \f$. Its pressure \f$ p \f$ multiplies an error of
+  !! \f$ v \f$ by the inertia of all the fluid that the interface
+  !! displaces, which in a long channel with an outflow is far more than
+  !! the solid answers. With the compliant wall the fluid has the normal
+  !! interface velocity \f$ v_n + (p + \phi - p_r) / Z_s \f$ instead,
+  !! and the pressure change \f$ \phi \f$ that goes with it is the
+  !! solution of added_mass_model for the normal velocity
+  !! \f$ (p - p_r) / Z_s \f$. \f$ \phi \f$ is added to the fluid
+  !! pressure, which loads the solid and is the next reference. When the
+  !! solid velocity no longer changes and the velocity change
+  !! \f$ (p + \phi - p_r) / Z_s \f$ of the condition vanishes,
+  !! \f$ \phi \f$ is zero and the fluid and the solid are those of the
+  !! Dirichlet-Neumann coupling.
+  subroutine flex_robin_correct(this)
+    class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
+    integer :: n_f
+
+    n_f = this%ale%bc_moving%msk(0)
+    if (.not. this%am_fresh) call this%added_mass_impedance()
+    call this%interface_pressure(this%rn_dv(:, 1))
+    this%rn_dv(:, 1) = (this%rn_dv(:, 1) - this%rn_p) / this%am_zs
+    ! The model starts from zero and leaves zero if there is nothing to do
+    call field_rzero(this%am_phi)
+    call this%added_mass_model(this%dvg, this%rn_dv(:, 1))
+    call field_add2(this%p, this%am_phi, this%dm_Xh%size())
+    call this%interface_pressure(this%rn_p)
+    this%rn_corr = this%interface_rms(this%rn_dv)
+  end subroutine flex_robin_correct
+
   !> Set the uniform pressure p0 so that the fluid volume can follow the
   !! trial velocity of the solid: its net flux through the interface of
   !! the trial mesh balances the net flux of the fluid velocity through
@@ -1064,23 +1217,9 @@ contains
     class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
     type(time_state_t), intent(in) :: time
     logical, intent(in) :: first
-    real(kind=rp) :: nrm(3), area, dp0, res_start, flux(2)
-    integer :: i, k, m, idx(4), newton_iter, ksp_iter, ierr
+    real(kind=rp) :: dp0, res_start, flux(2)
+    integer :: newton_iter, ksp_iter, ierr
     character(len=LOG_SIZE) :: log_buf
-
-    this%nda = 0.0_rp
-    associate (bc => this%ale%bc_moving)
-      do i = 1, size(this%facet_if)
-         k = bc%facet_node_msk(i)
-         m = this%facet_if(i)
-         idx = nonlinear_index(k, this%Xh%lx, this%Xh%ly, this%Xh%lz)
-         nrm = this%c_Xh%get_normal(idx(1), idx(2), idx(3), idx(4), &
-              bc%facet(i))
-         area = this%c_Xh%get_area(idx(1), idx(2), idx(3), idx(4), &
-              bc%facet(i))
-         this%nda(m, :) = this%nda(m, :) + area * nrm
-      end do
-    end associate
 
     if (first) then
        this%flux_bdry = this%boundary_flux()
@@ -1272,13 +1411,28 @@ contains
   subroutine flex_added_mass_impedance(this)
     class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
     character(len=LOG_SIZE) :: log_buf
-    integer :: n_f
+    integer :: n_f, ksp_iter
 
     n_f = size(this%am_zs)
     if (this%am_auto) then
        call this%solid%interface_impedance(this%am_dt)
        call interface_evaluate(this%solid_to_fluid, this%am_zs, &
             this%solid%imp, this%buf_f)
+    else if (this%am_response) then
+       ! The inverse of the compliance; a node that does not give way
+       ! (fixed boundary of the solid) gets the largest number
+       ! With the volume constraint the response of the solid to a
+       ! uniform pressure was solved in this step by constrain_volume
+       call this%solid%interface_compliance(this%am_dt, &
+            .not. this%volume_constraint, ksp_iter)
+       call interface_evaluate(this%solid_to_fluid, this%am_zs, &
+            this%solid%imp, this%buf_f)
+       this%am_zs = 1.0_rp / max(this%am_zs, tiny(1.0_rp))
+       if (.not. this%volume_constraint) then
+          write(log_buf, '(A,I0)') 'Uniform pressure response of the ' // &
+               'solid, CG iterations: ', ksp_iter
+          call neko_log%message(log_buf)
+       end if
     else
        this%am_zs = this%am_zs_value
     end if
@@ -1309,13 +1463,16 @@ contains
   !! The model only steers the iteration; the converged state does not
   !! depend on it.
   !! @param x Interface vector at the moving boundary nodes.
+  !! @param xn If present, a normal velocity at the moving boundary nodes
+  !! that is taken, and changed, in place of x, which is then not used.
   !! @note Device port: the sums over the interface facets run on the host
   !! and read the facet areas and normals there. Only vectors of the size
   !! of the interface go to the device (five per call) and come back
   !! (four); the fields are filled, summed and solved on the device.
-  subroutine flex_added_mass_model(this, x)
+  subroutine flex_added_mass_model(this, x, xn)
     class(fluid_pnpn_fsi_flex_t), intent(inout) :: this
     real(kind=rp), intent(inout) :: x(:, :)
+    real(kind=rp), intent(inout), optional :: xn(:)
     real(kind=rp) :: bddt, a, nrm(3), bnorm
     real(kind=rp) :: b_if(size(x, 1)), h2_if(size(x, 1)), phi_if(size(x, 1))
     real(kind=rp) :: n_if(size(x, 1), 3)
@@ -1340,7 +1497,11 @@ contains
          a = this%c_Xh%get_area(idx(1), idx(2), idx(3), idx(4), bc%facet(i))
          nrm = this%c_Xh%get_normal(idx(1), idx(2), idx(3), idx(4), &
               bc%facet(i))
-         b_if(m) = b_if(m) - bddt * a * dot_product(nrm, x(m, :))
+         if (present(xn)) then
+            b_if(m) = b_if(m) - bddt * a * xn(m)
+         else
+            b_if(m) = b_if(m) - bddt * a * dot_product(nrm, x(m, :))
+         end if
          h2_if(m) = h2_if(m) + bddt * a / this%am_zs(m)
          n_if(m, :) = n_if(m, :) + a * nrm
       end do
@@ -1399,6 +1560,10 @@ contains
     this%am_mon%name = 'Added mass'
 
     call gather(phi_if, this%am_phi)
+    if (present(xn)) then
+       xn = xn + phi_if / this%am_zs
+       return
+    end if
     do c = 1, 3
        call gather(n_if(:, c), this%am_n(c))
     end do
@@ -1824,13 +1989,13 @@ contains
     class(fluid_pnpn_fsi_flex_t), target, intent(inout) :: this
     type(time_state_t), intent(in) :: time
     type(time_step_controller_t), intent(in) :: dt_controller
-    real(kind=rp) :: rnorm, res_target, jr(2)
+    real(kind=rp) :: rnorm, res_target, jr(2), flux(2)
     real(kind=rp), allocatable :: d(:, :)
     real(kind=rp) :: tau(3), lag
     integer :: j, m, nstall
     logical :: stagnated, resolved
     real(kind=dp) :: t0, t1, t_mesh, t_fluid, t_solid
-    integer :: i, k, kit, n, n_f, nsub, ncol
+    integer :: i, k, kit, n, n_f, nsub, ncol, ierr
     logical :: converged
     character(len=LOG_SIZE) :: log_buf
     character(len=12) :: step_str
@@ -1905,6 +2070,8 @@ contains
        call this%set_extension_base(time)
     end if
 
+    if (this%robin) call this%robin_start(time)
+
     converged = .false.
     stagnated = .false.
     nstall = 0
@@ -1972,6 +2139,13 @@ contains
           call this%extension%last_mon(i)%print_result(time%tstep)
        end do
 
+       if (this%robin) then
+          t1 = MPI_Wtime()
+          call this%robin_correct()
+          call this%am_mon%print_result(time%tstep)
+          t_fluid = t_fluid + MPI_Wtime() - t1
+       end if
+
        ! Solid under the fluid load
        t1 = MPI_Wtime()
        call profiler_start_region('Solid', 2)
@@ -1989,8 +2163,15 @@ contains
        end if
        call this%solid%solve_trial(real(time%dt, kind=rp))
        call this%transfer_velocity()
+       call this%interface_normals()
        if (this%volume_constraint) then
-          call this%constrain_volume(time, kit .eq. 1)
+          if (this%robin) then
+             ! The uniform pressure response is the one of robin_start
+             if (kit .eq. 1) this%flux_bdry = this%boundary_flux()
+             call this%constrain_volume(time, .false.)
+          else
+             call this%constrain_volume(time, kit .eq. 1)
+          end if
        end if
        call profiler_end_region('Solid', 2)
        t_solid = t_solid + MPI_Wtime() - t1
@@ -2005,7 +2186,7 @@ contains
        rnorm = this%interface_rms(this%r)
 
        ! New column from the change since the previous pass
-       if (kit .gt. 1) then
+       if (kit .gt. 1 .and. .not. this%robin) then
           if (resolved) then
              ncol = ncol + 1
              this%iqn_v(:, :, ncol) = this%r - this%r_prev
@@ -2092,11 +2273,33 @@ contains
           write(log_buf, '(A12,A3,E15.7,3x,E15.7,3x,E15.7)') &
                step_str, ' | ', this%p0, this%flux_start, this%flux_final
           call neko_log%message(log_buf)
+       else
+          ! Net flux through the interface per interface area, of the
+          ! velocity given to the fluid and of the solid velocity
+          flux(1) = sum((this%vs - this%r) * this%nda)
+          flux(2) = sum(this%vs * this%nda)
+          call MPI_Allreduce(MPI_IN_PLACE, flux, 2, MPI_REAL_PRECISION, &
+               MPI_SUM, NEKO_COMM, ierr)
+          write(log_buf, '(A12,A3,A15,3x,A15)') &
+               'Net flux    ', ' | ', 'Iterate/area:', 'Solid/area:'
+          call neko_log%message(log_buf)
+          write(log_buf, '(A12,A3,E15.7,3x,E15.7)') &
+               step_str, ' | ', flux / this%if_area
+          call neko_log%message(log_buf)
+       end if
+       if (this%robin) then
+          write(log_buf, '(A12,A3,A15)') 'Robin       ', ' | ', &
+               'Velocity corr.:'
+          call neko_log%message(log_buf)
+          write(log_buf, '(A12,A3,E15.9)') step_str, ' | ', this%rn_corr
+          call neko_log%message(log_buf)
        end if
 
-       ! The net flux that is left counts as a residual of its own
+       ! The net flux that is left and the velocity change of the Robin
+       ! condition count as residuals of their own
        if (kit .ge. this%min_subiter .and. rnorm .le. res_target .and. &
-            abs(this%flux_final) .le. res_target) then
+            abs(this%flux_final) .le. res_target .and. &
+            this%rn_corr .le. res_target) then
           converged = .true.
           exit
        end if
@@ -2108,8 +2311,11 @@ contains
           exit
        end if
 
-       ! Quasi-Newton update, or relaxation if there is no information yet
-       if (this%imvj) then
+       ! Quasi-Newton update, or relaxation if there is no information yet.
+       ! Robin condition: the next iterate is the solid velocity.
+       if (this%robin) then
+          this%dvg = this%r
+       else if (this%imvj) then
           if (ncol .eq. 0 .and. this%mvj_nsteps .eq. 0) then
              this%dvg = this%relax * this%r
           else
@@ -2129,7 +2335,9 @@ contains
        else
           this%dvg = this%relax * this%r
        end if
-       if (this%am_model) call this%am_mon%print_result(time%tstep)
+       if (this%am_model .and. .not. this%robin) then
+          call this%am_mon%print_result(time%tstep)
+       end if
 
        do i = 1, n_f
           k = this%ale%bc_moving%msk(i)
@@ -2279,6 +2487,8 @@ contains
     if (allocated(this%wgt_area)) deallocate(this%wgt_area)
     if (allocated(this%facet_if)) deallocate(this%facet_if)
     if (allocated(this%nda)) deallocate(this%nda)
+    if (allocated(this%rn_p)) deallocate(this%rn_p)
+    if (allocated(this%rn_dv)) deallocate(this%rn_dv)
     if (allocated(this%vs_p0)) deallocate(this%vs_p0)
     if (allocated(this%sig_p0)) deallocate(this%sig_p0)
     if (this%volume_constraint) then
