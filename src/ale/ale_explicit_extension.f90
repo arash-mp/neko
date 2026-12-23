@@ -41,9 +41,12 @@
 !! with \f$ x_0 \f$ the undeformed position of the node, \f$ f_0 \f$ the
 !! undeformed position of its foot, \f$ u_f \f$ the displacement of the
 !! foot and \f$ R_f \f$ the rotation of the boundary at the foot. The blend
-!! is \f$ \phi = 1 - q^2 (3 - 2q) \f$, \f$ q = d_m / (d_m + d_f) \f$, with
-!! the distances to the nearest node of the moving and of the fixed
-!! boundaries on the undeformed mesh. Translation and rotation carry the
+!! is \f$ \phi = 1 - q \f$ (`linear`) or \f$ \phi = 1 - q^2 (3 - 2q) \f$
+!! (`smooth`), \f$ q = d_m / (d_m + d_f) \f$, with the distances to the
+!! nearest node of the moving and of the fixed boundaries on the undeformed
+!! mesh. In a channel, `linear` squeezes all layers equally; `smooth` keeps
+!! the layers at the walls, takes the motion in the middle and folds there
+!! when the wall moves in by 2/3 of the gap. Translation and rotation carry the
 !! same weight, so a rigid motion of the whole boundary moves a node to
 !! the same place whichever foot it has.
 !!
@@ -126,6 +129,8 @@ module ale_explicit_extension
   type, public :: ale_explicit_extension_t
      !> Rotate the fibre between a node and its foot with the boundary.
      logical :: rotation = .true.
+     !> Blend linear in the distance, otherwise smooth.
+     logical :: linear_blend = .false.
      !> Values carried by a foot: displacement, and a and c if `rotation`.
      integer :: n_comp = 3
      type(dofmap_t), pointer :: dof => null()
@@ -207,13 +212,15 @@ contains
   !! @param bc_moving The moving boundary.
   !! @param bc_fixed The fixed boundaries.
   !! @param rotation Rotate the fibres with the boundary.
+  !! @param blend `linear` or `smooth`.
   subroutine ale_explicit_extension_init(this, gs_h, bc_moving, bc_fixed, &
-       rotation)
+       rotation, blend)
     class(ale_explicit_extension_t), intent(inout) :: this
     type(gs_t), intent(inout), target :: gs_h
     type(zero_dirichlet_t), intent(inout), target :: bc_moving
     type(zero_dirichlet_t), intent(inout) :: bc_fixed
     logical, intent(in) :: rotation
+    character(len=*), intent(in) :: blend
     integer, allocatable :: gid(:), first(:)
     integer :: i, c, n, m
     real(kind=dp) :: t0
@@ -223,6 +230,15 @@ contains
     t0 = MPI_Wtime()
     this%rotation = rotation
     this%n_comp = merge(9, 3, rotation)
+    select case (blend)
+    case ('linear')
+       this%linear_blend = .true.
+    case ('smooth')
+       this%linear_blend = .false.
+    case default
+       call neko_error("ale_explicit_extension: ale.extension.blend must " // &
+            "be linear or smooth, got " // blend)
+    end select
     this%gs_h => gs_h
     this%dof => gs_h%dofmap
     this%msk => bc_moving%msk
@@ -401,7 +417,11 @@ contains
              this%phi%x(i, 1, 1, 1) = 0.0_rp
           else
              q = d_m / (d_m + d_f)
-             this%phi%x(i, 1, 1, 1) = 1.0_rp - q * q * (3.0_rp - 2.0_rp * q)
+             if (this%linear_blend) then
+                this%phi%x(i, 1, 1, 1) = 1.0_rp - q
+             else
+                this%phi%x(i, 1, 1, 1) = 1.0_rp - q * q * (3.0_rp - 2.0_rp * q)
+             end if
           end if
        end if
     end do

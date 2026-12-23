@@ -188,7 +188,7 @@ contains
     type(json_file), intent(inout) :: params
     type(json_file) :: solver_params, precon_params
     character(len=:), allocatable :: precon_type, equation, solver_type
-    character(len=:), allocatable :: geometry
+    character(len=:), allocatable :: geometry, blend
     integer :: i, j, n
     integer(c_size_t) :: ptr_size
     type(c_ptr) :: ptr
@@ -221,7 +221,9 @@ contains
     if (this%equation .eq. ALE_EXT_EXPLICIT) then
        call json_get_or_default(params, 'ale.extension.rotation', rotation, &
             .true.)
-       call this%explicit%init(gs_h, ale%bc_moving, ale%bc_fixed, rotation)
+       call json_get(params, 'ale.extension.blend', blend)
+       call this%explicit%init(gs_h, ale%bc_moving, ale%bc_fixed, rotation, &
+            blend)
        return
     end if
 
